@@ -1,0 +1,749 @@
+"""parallax-mcp: the MCP server of parallax.
+
+Three kinds of tools. Project tools set where projects live, start a project and its extractor folders, choose the
+one to work in, and enter PDFs where they sit. Reader tools (reader_*) take the key of one sealed packet and reach
+only that packet: its page images and text, its own rows, its checker. Reviewer tools pack readers, compare, show
+and settle disagreements, refine the prompt, and file. A reader agent is given the reader tools only (see
+.claude/agents/parallax-reader.md), so it cannot reach the other reading, the ledger or any folder.
+
+A small built-in JSON-RPC 2.0 server over stdio, the same design as orchid-mcp and orchid-sage's fallback, so it
+needs no MCP SDK. The location of projects comes from the settings file (setup_location); --project or
+PARALLAX_PROJECT still opens a standalone extractor folder.
+"""
+from __future__ import annotations
+
+import argparse
+import inspect
+import json
+import os
+import sys
+import types
+import typing
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any, Literal
+
+from parallax import __version__, config
+from parallax import project as pj
+from parallax.state import Cause, Kind, LedgerError, Verdict
+
+SERVER_NAME = "parallax-mcp"
+INSTRUCTIONS = (
+    "parallax: two independent readers extract every printed value of a paper; a reviewer settles each disagreement "
+    "on the page image; every paper and disagreement is tracked until concluded. Setting up: ask the user where "
+    "projects should live (setup_location suggests Downloads) and what to name the project before new_project; "
+    "list_projects and use_extractor choose the extractor folder; add_papers enters PDFs where they sit, never "
+    "copied. Reader tools (reader_*) need the key "
+    "of one packet and touch only that packet. Reviewer tools: status, add_paper, pack (returns one key per reader), "
+    "compare, label_diff, items, show_item, show_items, settle, settle_many, reopen, file_paper, drop. The refining "
+    "loop: every disagreement settled as rule_unclear gets add_rule (or rule_outcome declined) "
+    "before the next paper is packed; amend_rule corrects or withdraws one; get_prompt before writing a rule; "
+    "scoreboard shows disagreement per prompt version; report writes a page for the user. "
+    "Never pass one reader's key, rows or findings to the "
+    "other reader."
+)
+IMAGE = "_image_png_b64"
+PROJECT: Path | None = None   # a standalone extractor folder given at start (--project), the older way
+CURRENT: Path | None = None   # the extractor folder chosen with use_extractor
+
+
+def _fixed() -> Path | None:
+    root = PROJECT or os.environ.get("PARALLAX_PROJECT")
+    return Path(root) if root else None
+
+
+def _project() -> pj.Extraction:
+    root = CURRENT or _fixed()
+    if root is None:
+        raise pj.ProjectError("no extractor folder chosen: list_projects, then use_extractor (or new_project)")
+    return pj.Extraction(root)
+
+
+def _call(fn: Callable[..., dict], *args: Any, **kwargs: Any) -> dict:
+    try:
+        return fn(*args, **kwargs)
+    except (pj.ProjectError, config.ConfigError, LedgerError, ValueError, KeyError) as exc:
+        return {"error": str(exc)}
+
+
+def _reader(key: str) -> tuple[pj.Extraction, pj.Packet]:
+    """The packet a key opens, in whichever extractor folder holds it."""
+    extra = [p for p in (_fixed(), CURRENT) if p is not None]
+    for ex in pj.all_extractions(extra):
+        pk = ex.find_packet(key)
+        if pk is not None:
+            return ex, pk
+    raise pj.ProjectError("no packet opens with this key")
+
+
+# ---------------------------------------------------------------- projects and extractor folders
+def setup_location(location: str | None = None) -> dict:
+    """Where parallax projects live. Without location: the current one and the suggestion (Downloads, where PDFs
+    usually arrive). Ask the user which folder they want before setting it; with location: set it."""
+    def run():
+        if location:
+            return {"location": str(config.set_location(Path(location)))}
+        loc = config.location()
+        return {"location": str(loc) if loc else None, "suggested": str(config.suggested_location()),
+                "settings_file": str(config.config_path())}
+    return _call(run)
+
+
+def list_projects() -> dict:
+    """Every project at the location, with its extractor folders and how many papers each has open. Also lists the
+    standalone extractor folders this server works on (a folder with its own prompt/PROMPT.md and no project.json,
+    opened with --project or PARALLAX_PROJECT, or the one chosen now); status, add_paper and pack act on those
+    without their being part of a project."""
+    def run():
+        out = []
+        loc = config.location()
+        for proj in (config.projects(loc) if loc is not None and loc.exists() else []):
+            exs = []
+            for f in config.extractors(proj):
+                ex = pj.Extraction(f)
+                exs.append({"extractor": f.name.removesuffix(config.EXTRACTOR_SUFFIX), "papers": len(ex.papers()),
+                            "open": len(ex.ledger.open_papers())})
+            out.append({"project": proj.name, "extractors": exs})
+        inside = {e.root.resolve() for e in pj.all_extractions()}
+        standalone = []
+        for f in dict.fromkeys(x for x in (CURRENT, _fixed()) if x is not None):
+            if Path(f).resolve() in inside:
+                continue
+            ex = pj.Extraction(f)
+            standalone.append({"folder": str(ex.root), "papers": len(ex.papers()),
+                               "open": len(ex.ledger.open_papers()), "prompt": str(ex.prompt_dir / "PROMPT.md"),
+                               "in_use": (CURRENT or _fixed()).resolve() == ex.root.resolve()})
+        return {"location": str(loc) if loc else None, "projects": out, "standalone_folders": standalone,
+                "current": str(CURRENT) if CURRENT else None}
+    return _call(run)
+
+
+def new_project(name: str, location: str | None = None, first_extractor: str = "main",
+                prompt_file: str | None = None, from_folder: str | None = None) -> dict:
+    """Start a project: a folder named name at the location, with its prompt and a first extractor folder. Ask the
+    user for the location (suggest Downloads) and the project's name first. prompt_file: a prompt to start from
+    (default: the bundled oxide thermochemistry prompt). from_folder: an existing extraction folder (paper_list.csv
+    and papers/) whose PDFs are entered where they sit. The new extractor folder becomes the current one."""
+    def run():
+        global CURRENT
+        loc = config.set_location(Path(location)) if location else config.require_location()
+        folder = pj.create_project(loc, name, Path(prompt_file) if prompt_file else None)
+        ex = pj.create_extractor(folder, first_extractor, Path(from_folder) if from_folder else None)
+        CURRENT = ex.root
+        return {"project": str(folder), "extractor": str(ex.root), "papers": len(ex.papers()),
+                "prompt_version": ex.prompt_version(), "papers_folder": str(ex.root / "papers")}
+    return _call(run)
+
+
+def new_extractor(project: str, name: str, from_folder: str | None = None) -> dict:
+    """Add an extractor folder to a project; it shares the project's prompt. from_folder: an existing extraction
+    folder whose PDFs are entered where they sit. The new folder becomes the current one."""
+    def run():
+        global CURRENT
+        ex = pj.create_extractor(config.project_folder(project), name, Path(from_folder) if from_folder else None)
+        CURRENT = ex.root
+        return {"extractor": str(ex.root), "papers": len(ex.papers()), "papers_folder": str(ex.root / "papers")}
+    return _call(run)
+
+
+def use_extractor(project: str, extractor: str) -> dict:
+    """Choose the extractor folder the reviewer tools act on."""
+    def run():
+        global CURRENT
+        folder = config.extractor_folder(config.project_folder(project), extractor)
+        ex = pj.Extraction(folder)
+        CURRENT = ex.root
+        return {"extractor": str(ex.root), "papers": len(ex.papers()), "open": len(ex.ledger.open_papers())}
+    return _call(run)
+
+
+def add_papers(pdfs: list[str] | None = None) -> dict:
+    """Enter PDFs in the current extractor folder where they sit; nothing is copied. Without pdfs: every PDF in its
+    papers/ folder not yet entered. Each gets the next free id (P001, P002, ...); use add_paper to give an id."""
+    def run():
+        ex = _project()
+        added = ex.add_inbox() if not pdfs else [ex.add_paper(ex.next_id(), Path(p)) for p in pdfs]
+        return {"added": [{"paper": r["ledger_id"], "pages": r["pages"], "file": r["file"],
+                           "where": r["path"] or "papers/"} for r in added]}
+    return _call(run)
+
+
+# ---------------------------------------------------------------- reader tools
+BRIEF_PART_CHARS = 24_000  # a tool result over about 50 KB reaches the agent only as a file it cannot open
+
+
+def _chunks(text: str, limit: int) -> list[str]:
+    """Split at line ends into pieces of at most limit characters (a longer single line is cut), joining back
+    to text exactly."""
+    out, cur = [], ""
+    for line in text.splitlines(keepends=True):
+        while len(line) > limit:
+            if cur:
+                out.append(cur)
+                cur = ""
+            out.append(line[:limit])
+            line = line[limit:]
+        if len(cur) + len(line) > limit:
+            out.append(cur)
+            cur = ""
+        cur += line
+    return [*out, cur] if cur or not out else out
+
+
+def reader_brief(key: str, part: int = 1) -> dict:
+    """Start here, with part 1: the paper you read (id, DOI, file, number of pages), how to work through these
+    tools, and how many parts the brief has. Then call it with part 2, 3, ... up to parts: the extraction prompt
+    and its example rows, in order. Read every part in full before you start reading the paper."""
+    def run():
+        p, pk = _reader(key)
+        rec = pk.paper_list
+        # The prompt as packed; packets made before that keep reading the current one.
+        src = pk.folder if (pk.folder / "PROMPT.md").exists() else p.prompt_dir
+        ex = src / "example_rows.jsonl"
+        sections = [("prompt", (src / "PROMPT.md").read_text(encoding="utf-8")),
+                    ("example_rows", ex.read_text(encoding="utf-8") if ex.exists() else "")]
+        pieces = [(name, i, len(cs), c) for name, text in sections
+                  for cs in [_chunks(text, BRIEF_PART_CHARS)] for i, c in enumerate(cs, 1)]
+        parts = 1 + len(pieces)
+        if not 1 <= part <= parts:
+            raise pj.ProjectError(f"the brief has parts 1 to {parts}")
+        if part > 1:
+            name, i, n, text = pieces[part - 2]
+            return {"part": part, "parts": parts, "section": name, "section_part": f"{i} of {n}", "text": text}
+        listing = ", ".join(f"part {k} is {nm} {i} of {n}" for k, (nm, i, n, _) in enumerate(pieces, 2))
+        return {"part": 1, "parts": parts,
+                "read_next": f"call reader_brief with part 2 to {parts} and read each in full before starting "
+                             f"({listing})",
+                "paper": pk.meta["paper"], "ledger_id": rec["ledger_id"], "doi": rec["doi"], "file": rec["file"],
+                "paper_field": rec["file"][:-4], "pages": int(rec["pages"]),
+                "prompt_version": pk.meta["prompt_version"],
+                "finished": pk.meta.get("finished"),
+                **({"reopened": ("You are going on with your own earlier reading of this paper, which stopped "
+                                 "before you finished it: your rows are in your file (reader_read_rows) and the "
+                                 "note below says where they stop. Read every brief part, read your rows, view "
+                                 "the page images from where they stop to the last page, write the rest, then "
+                                 "reader_check, reader_fix_rows what it names, and reader_finish."
+                                 if pk.meta.get("resumed_unfinished") else
+                                 "You are going on with your own earlier reading of this paper: your rows are in "
+                                 "your file (reader_read_rows), and your finishing note was the one below. Run "
+                                 "reader_check, fix what it names with reader_fix_rows, read what the note says "
+                                 "is left, then reader_finish."),
+                    "your_earlier_note": pk.meta.get("note", ""),
+                    "rows_in_file": len(pk.output.read_text(encoding="utf-8").splitlines())
+                    if pk.output.exists() else 0} if pk.meta.get("reopened") else {}),
+                "working_note": pj.WORKING_NOTE}
+    return _call(run)
+
+
+def reader_page_text(key: str, page: int) -> dict:
+    """The PDF text layer of one page (p.1 is the first page of the file). Copy quotes from here exactly. Never take a
+    value from it: it loses minus signs, plus-minus, subscripts and degree signs."""
+    return _call(lambda: {"page": page, "text": pj.page_text(_reader(key)[1], page)})
+
+
+def reader_page_image(key: str, page: int, zoom: float = 2.0, clip: list[float] | None = None) -> dict:
+    """The image of one page. Values are read from here. zoom 0.5 to 6; clip [x0, y0, x1, y1] as fractions of the
+    page (0 to 1) shows part of it, e.g. [0, 0.5, 1, 1] for the lower half."""
+    return _call(lambda: {"page": page, "zoom": zoom, "clip": clip,
+                          IMAGE: pj.page_png(_reader(key)[1], page, zoom, clip)})
+
+
+def reader_write_rows(key: str, rows: list[dict], mode: Literal["append", "replace"] = "append") -> dict:
+    """Write extracted rows, one JSON object each, as the prompt defines them. append adds to your file; replace
+    rewrites it whole (to fix rows after reader_check)."""
+    def run():
+        _, pk = _reader(key)
+        return {"rows_in_file": pj.write_lines(pk, pk.output, rows, mode)}
+    return _call(run)
+
+
+def reader_fix_rows(key: str, replace: list[dict] | None = None, delete: list[int] | None = None) -> dict:
+    """Fix rows by line number (the numbers reader_check and reader_read_rows use) without resending the file.
+    replace is a list of {"line": n, "row": {...whole corrected row...}}; delete is a list of line numbers. All
+    changes apply together or none does; the row field is renumbered afterwards. Run reader_check again after."""
+    def run():
+        _, pk = _reader(key)
+        return pj.fix_lines(pk, replace or [], delete or [])
+    return _call(run)
+
+
+def reader_read_rows(key: str, start: int = 1, limit: int = 200) -> dict:
+    """Your own rows as written so far (line numbers from 1), to review or fix them."""
+    def run():
+        _, pk = _reader(key)
+        lines = pk.output.read_text(encoding="utf-8").splitlines() if pk.output.exists() else []
+        lines = [x for x in lines if x.strip()]
+        return {"total": len(lines), "rows": [json.loads(x) for x in lines[start - 1:start - 1 + limit]]}
+    return _call(run)
+
+
+def reader_write_misprints(key: str, misprints: list[dict], mode: Literal["append", "replace"] = "append") -> dict:
+    """Write misprint records as the prompt defines them: ledger_id, location, quote copied from the page text,
+    what."""
+    def run():
+        _, pk = _reader(key)
+        return {"misprints_in_file": pj.write_lines(pk, pk.misprints, misprints, mode)}
+    return _call(run)
+
+
+def reader_check(key: str) -> dict:
+    """Run the row checker on your rows and misprints. ERROR lines must be fixed; each WARN needs a fix or a reason
+    in your finishing note."""
+    return _call(lambda: pj.check(_reader(key)[1]))
+
+
+def reader_finish(key: str, status: Literal["done", "partial"], note: str = "") -> dict:
+    """End your reading. done needs 0 rows with errors; partial needs a note saying what is left. After this your
+    rows cannot be changed. The note also gives the reason for every WARN the checker left."""
+    def run():
+        p, pk = _reader(key)
+        return pj.finish(p, pk, status, note)
+    return _call(run)
+
+
+# ---------------------------------------------------------------- reviewer tools
+def status(include_closed: bool = False) -> dict:
+    """Every open paper with its stage and the next action; include_closed adds concluded and dropped papers."""
+    def run():
+        lg = _project().ledger
+        papers = list(lg.papers.values()) if include_closed else lg.open_papers()
+        return {"papers": len(lg.papers), "open": len(lg.open_papers()),
+                "rows": [{"paper": p.id, "stage": p.stage.value, "next": p.next_action(),
+                          **({"stale_output": p.stale_output} if p.stale_output else {})} for p in papers]}
+    return _call(run)
+
+
+def add_paper(paper: str, pdf: str, doi: str = "", title: str = "") -> dict:
+    """Enter one PDF where it sits, with the id you give it (e.g. O074), its DOI and title. Nothing is copied."""
+    return _call(lambda: _project().add_paper(paper, Path(pdf), doi, title))
+
+
+def pack(paper: str) -> dict:
+    """Build the sealed packets of readers A and B and return one key for each. Give each reader only its own key.
+    Packing again replaces a packet and its key."""
+    def run():
+        p = _project()
+        return {"paper": paper, "prompt_version": p.prompt_version(), "key_A": p.pack(paper, "A"),
+                "key_B": p.pack(paper, "B")}
+    return _call(run)
+
+
+def reopen_reading(paper: str, reader: Literal["A", "B"], reason: str, by: str) -> dict:
+    """Before the comparison, let one reader go on with its own reading: fix rows the check names, read what a
+    partial reading left, or resume a reading whose agent stopped before finishing (its session ended). Returns a
+    new key for that reader only (the old one stops working). Start a fresh parallax-reader with just the key; the
+    reader sees its own rows and note, never the reason or the other reading. Use it instead of packing again,
+    which would throw the reading away."""
+    def run():
+        p = _project()
+        return {"paper": paper, "reader": reader, f"key_{reader}": p.reopen_reading(paper, reader, reason, by),
+                "stage": p.ledger.paper(paper).stage.value}
+    return _call(run)
+
+
+def compare(paper: str) -> dict:
+    """Compare the two finished readings; every line that is not agreed becomes a disagreement to settle. The result
+    also counts, per label field (topic, value_type, system, phases, source, uncertainty_meaning and the rest), the
+    paired rows whose labels differ, and the rows only one reader has. Those are not items; label_diff lists them."""
+    def run():
+        from parallax import compare as cmp
+        p = _project()
+        out = p.compare(paper)
+        recs = {r: [json.loads(x) for x in p.packet(paper, r).output.read_text(encoding="utf-8").splitlines()
+                    if x.strip()] for r in ("A", "B")}
+        d = cmp.label_diff(recs["A"], recs["B"], limit=0)
+        return out | {"label_differences": {f: v["differ"] for f, v in d["fields"].items() if v["differ"]},
+                      "rows_only_one_reader": {"A": len(d["only_A"]), "B": len(d["only_B"])}}
+    return _call(run)
+
+
+def label_diff(paper: str, fields: list[str] | None = None, limit: int = 25) -> dict:
+    """The differences the comparison does not itemize. Pairs the two finished readings by page and printed number
+    (then by quote) and lists, per field, the distinct (A, B) values with a count and row numbers. Fields default to
+    value_type, topic, system, phases, unit, source, uncertainty, uncertainty_printed, uncertainty_meaning,
+    value_printed, number_words and qualifier_words (words in value_printed such as about or richer). Also lists the
+    rows only one reader has. Read-only; it records nothing in the ledger."""
+    from parallax import compare as cmp
+
+    def run():
+        p = _project()
+        recs = {}
+        for r in ("A", "B"):
+            pk = p.packet(paper, r)
+            if not pk.meta.get("finished"):
+                raise pj.ProjectError(f"reader {r} of {paper} has not finished")
+            recs[r] = [json.loads(x) for x in pk.output.read_text(encoding="utf-8").splitlines() if x.strip()]
+        if fields and (bad := [f for f in fields if f not in cmp.LABEL_FIELDS]):
+            raise pj.ProjectError(f"unknown fields {bad}; choose from {cmp.LABEL_FIELDS}")
+        return {"paper": paper, **cmp.label_diff(recs["A"], recs["B"], fields, limit)}
+    return _call(run)
+
+
+def items(paper: str, include_settled: bool = False) -> dict:
+    """The disagreements of a paper: id, page, printed number, kind, and verdict once settled."""
+    def run():
+        pp = _project().ledger.paper(paper)
+        return {"paper": paper, "stage": pp.stage.value, "items": [
+            {"id": i.id, "page": i.page, "value": i.value, **({"value_B": i.value_b} if i.value_b else {}),
+             "status": i.status,
+             "verdict": i.verdict.value if i.verdict else None, "cause": i.cause.value if i.cause else None,
+             "rule": i.rule, **({"previous": i.previous} if i.previous else {}),
+             **({"changed_after_filing": True} if i.changed_after_filing else {})}
+            for i in pp.items.values() if include_settled or not i.settled or not i.learned],
+            **({"stale_output": pp.stale_output} if pp.stale_output else {})}
+    return _call(run)
+
+
+def show_item(item: str) -> dict:
+    """One disagreement: the rows of reader A and reader B behind it, and a crop of the page image where each
+    reader's row sits (found by its quote, then by the number), one crop per distinct place."""
+    def run():
+        import base64
+        p = _project()
+        out = p.item_rows(item)
+        quotes = list(dict.fromkeys(rows[0].get("quote", "") for rows in out["rows"].values() if rows)) or [""]
+        crops = [p.page_crop(item.rsplit("-", 1)[0], int(out["page"] or 0), out["value"], q) for q in quotes]
+        crops = list(dict.fromkeys(c for c in crops if c))
+        if crops:
+            out["crops"] = f"{len(crops)} image(s), in the order of the readers' quotes"
+            out[IMAGE] = [base64.b64encode(c).decode() for c in crops]
+        else:
+            out["crop"] = "not found in the text layer; view the page with zoom"
+        return out
+    return _call(run)
+
+
+def show_items(items: list[str], crops: bool = False) -> dict:
+    """Several disagreements at once, for settling a class of them. The rows of both readers behind each, trimmed to
+    the fields a settlement turns on. With crops, also the page crops (one per distinct place, at most 8 images in
+    all, so ask for few items at a time when crops are needed)."""
+    def run():
+        import base64
+        p = _project()
+        out, images = [], []
+        keep = ("row", "location", "value_printed", "uncertainty_printed", "phases", "value_type", "topic", "system",
+                "unit", "source", "quote")
+        for item in items:
+            rows = p.item_rows(item)
+            slim = {r: [{k: x.get(k) for k in keep} for x in xs] for r, xs in rows["rows"].items()}
+            entry = {k: rows[k] for k in ("item", "status", "page", "value", "value_B") if k in rows} | {"rows": slim}
+            if crops and len(images) < 8:
+                quotes = list(dict.fromkeys(xs[0].get("quote", "") for xs in rows["rows"].values() if xs)) or [""]
+                for q in quotes:
+                    c = p.page_crop(item.rsplit("-", 1)[0], int(rows["page"] or 0), rows["value"], q)
+                    if c and len(images) < 8:
+                        images.append(base64.b64encode(c).decode())
+                        entry.setdefault("crop_images", []).append(len(images))
+            out.append(entry)
+        res: dict = {"items": out}
+        if images:
+            res[IMAGE] = images
+        return res
+    return _call(run)
+
+
+def settle_many(items: list[str], verdict: Literal["A", "B", "both", "neither"],
+                cause: Literal["rule_unclear", "reader_slip", "text_layer", "pairing_artifact", "misprint"],
+                basis: str, by: str, note: str = "") -> dict:
+    """Settle a list of disagreements of one class with one verdict, cause and basis. Each is recorded as its own
+    settlement in the ledger. All are checked first; if any would be refused (unknown id, already settled), none is
+    recorded and the error names it."""
+    def run():
+        Verdict(verdict), Cause(cause)
+        if not items or len(set(items)) != len(items):
+            raise pj.ProjectError("give each item once")
+        p = _project()
+        for item in items:
+            p.ledger.allowed(Kind.SETTLED, item.rsplit("-", 1)[0], by, item=item, verdict=verdict, cause=cause,
+                             basis=basis, note=note)
+        for item in items:
+            p.ledger.record(Kind.SETTLED, item.rsplit("-", 1)[0], by, item=item, verdict=verdict, cause=cause,
+                            basis=basis, note=note)
+        papers = {i.rsplit("-", 1)[0] for i in items}
+        return {"settled": len(items), "stages": {x: p.ledger.paper(x).stage.value for x in papers},
+                "next": {x: p.ledger.paper(x).next_action() for x in papers}}
+    return _call(run)
+
+
+def settle(item: str, verdict: Literal["A", "B", "both", "neither"],
+           cause: Literal["rule_unclear", "reader_slip", "text_layer", "pairing_artifact", "misprint"],
+           basis: str, by: str, note: str = "") -> dict:
+    """Record the decision on one disagreement. Settling an item that is already settled records a second look (the
+    earlier verdict stays in the ledger and in items as previous); on a filed paper it also unfiles it, marks the item
+    changed_after_filing and names the stale output file, so the paper is settled and filed again.
+    verdict: whose reading the page image supports. cause: why they
+    differed. basis: what was looked at (page, table, crop). by: who decided."""
+    def run():
+        Verdict(verdict), Cause(cause)
+        p = _project()
+        p.ledger.record(Kind.SETTLED, item.rsplit("-", 1)[0], by, item=item, verdict=verdict, cause=cause,
+                        basis=basis, note=note)
+        pp = p.ledger.paper(item.rsplit("-", 1)[0])
+        return {"item": item, "stage": pp.stage.value, "next": pp.next_action()}
+    return _call(run)
+
+
+def reopen(item: str, reason: str, by: str) -> dict:
+    """Undo a settlement so it can be decided again; the reason is kept in the ledger."""
+    def run():
+        _project().ledger.record(Kind.REOPENED, item.rsplit("-", 1)[0], by, item=item, reason=reason)
+        return {"item": item, "reopened": True}
+    return _call(run)
+
+
+def rule_outcome(item: str, by: str, added: str | None = None, declined: str | None = None) -> dict:
+    """For a disagreement settled as rule_unclear: added is the rule number written into the prompt, or declined is
+    why no rule is added. Exactly one of the two."""
+    def run():
+        if (added is None) == (declined is None):
+            raise pj.ProjectError("give exactly one of added or declined")
+        p = _project()
+        if added is not None:
+            p.ledger.record(Kind.RULE_ADDED, item.rsplit("-", 1)[0], by, item=item, rule=added)
+        else:
+            p.ledger.record(Kind.RULE_DECLINED, item.rsplit("-", 1)[0], by, item=item, reason=declined)
+        pp = p.ledger.paper(item.rsplit("-", 1)[0])
+        return {"item": item, "stage": pp.stage.value, "next": pp.next_action()}
+    return _call(run)
+
+
+def add_rule(title: str, text: str, by: str, items: list[str] | None = None, basis: str = "") -> dict:
+    """The refining loop. Write a new numbered rule into the prompt for one or more disagreements settled as
+    rule_unclear, so the next round's readers do not split on it. title is the bold lead-in, text the rule. The
+    prompt version changes; the old prompt is kept in prompt/history/. New readings cannot be packed while a filed
+    paper still has rule_unclear disagreements without a rule or a declined reason. For a rule the comparison has
+    no item for (label differences such as value_type, topic, system, source; rows the checker refused), give basis
+    instead of items: the papers and rows it comes from."""
+    def run():
+        p = _project()
+        out = p.add_rule(title, text, items or [], by, basis)
+        out["open_for_rules"] = [{"paper": pp.id, "items": [i.id for i in pp.items.values() if not i.learned]}
+                                 for pp in p.ledger.papers.values() if any(not i.learned for i in pp.items.values())]
+        return out
+    return _call(run)
+
+
+def amend_rule(rule: int, by: str, reason: str, title: str = "", text: str = "") -> dict:
+    """Correct or withdraw a rule the refining loop added. With title and/or text the rule is rewritten in place
+    (what is not given stays). With neither it is withdrawn, and its number stays in the prompt as Withdrawn so
+    references to other rule numbers keep their meaning. The prompt before the change is kept in prompt/history/,
+    and the change with its reason in prompt/amendments.jsonl. Use it instead of writing a second rule to fix the
+    first. The prompt version changes."""
+    return _call(lambda: _project().amend_rule(rule, by, reason, title, text))
+
+
+def get_prompt() -> dict:
+    """The current prompt, its version, and the rules added so far by the loop (with the disagreements behind each).
+    Read it before writing a rule, so the new rule does not repeat or contradict an old one."""
+    def run():
+        p = _project()
+        log = p.prompt_dir / "rules.jsonl"
+        lines = log.read_text(encoding="utf-8").splitlines() if log.exists() else []
+        return {"prompt_version": p.prompt_version(),
+                "prompt": (p.prompt_dir / "PROMPT.md").read_text(encoding="utf-8"),
+                "loop_rules": [json.loads(x) for x in lines if x.strip()], "amendments": p._amendments()}
+    return _call(run)
+
+
+def scoreboard() -> dict:
+    """Disagreement per prompt version, oldest first: lines compared, share not agreed, and settled causes. The loop
+    works when rule_unclear_share falls from one round to the next."""
+    return _call(lambda: _project().scoreboard())
+
+
+def report() -> dict:
+    """Write report.html in the project folder: every paper's stage, disagreement per prompt version with a chart,
+    causes, rules added and declined, and what is still open. Give the user its path to open in a browser."""
+    from parallax import report as rp
+    return _call(lambda: {"report": str(rp.write(_project()))})
+
+
+def file_paper(paper: str, output: str, by: str) -> dict:
+    """File a paper whose disagreements are all settled; output is the path of the settled rows file."""
+    def run():
+        if not Path(output).exists():
+            raise pj.ProjectError(f"{output} does not exist")
+        p = _project()
+        p.ledger.record(Kind.FILED, paper, by, output=output)
+        pp = p.ledger.paper(paper)
+        return {"paper": paper, "stage": pp.stage.value, "next": pp.next_action()}
+    return _call(run)
+
+
+def drop(paper: str, reason: str, by: str) -> dict:
+    """Close a paper that will not be read, with the reason."""
+    def run():
+        _project().ledger.record(Kind.DROPPED, paper, by, reason=reason)
+        return {"paper": paper, "dropped": reason}
+    return _call(run)
+
+
+READER_TOOLS = [reader_brief, reader_page_text, reader_page_image, reader_write_rows, reader_fix_rows,
+                reader_read_rows,
+                reader_write_misprints, reader_check, reader_finish]
+PROJECT_TOOLS = [setup_location, list_projects, new_project, new_extractor, use_extractor, add_papers]
+REVIEWER_TOOLS = [status, add_paper, pack, reopen_reading, compare, label_diff, items, show_item,
+                  show_items, settle, settle_many, reopen, add_rule, amend_rule, rule_outcome,
+                  get_prompt, scoreboard, report, file_paper, drop]
+TOOLS = READER_TOOLS + PROJECT_TOOLS + REVIEWER_TOOLS
+
+
+# ---------------------------------------------------------------- MCP stdio protocol
+def _schema_for(tp: Any) -> dict[str, Any]:
+    origin, args = typing.get_origin(tp), typing.get_args(tp)
+    if origin in (typing.Union, types.UnionType):
+        non_none = [a for a in args if a is not type(None)]
+        inner = _schema_for(non_none[0]) if len(non_none) == 1 else {}
+        return {"anyOf": [inner, {"type": "null"}]} if type(None) in args else inner
+    if origin is typing.Literal:
+        return {"type": "string", "enum": list(args)}
+    if origin is list or tp is list:
+        return {"type": "array", "items": _schema_for(args[0]) if args else {}}
+    if origin is dict or tp is dict:
+        return {"type": "object"}
+    return {str: {"type": "string"}, int: {"type": "integer"}, float: {"type": "number"},
+            bool: {"type": "boolean"}}.get(tp, {})
+
+
+def _coerce(fn: Callable[..., Any], args: dict[str, Any]) -> dict[str, Any]:
+    """Convert arguments sent as text to the parameter's type. A client keeps the schema it read when it started,
+    so a parameter added later (reader_brief's part) arrives as "4"; a value that does not convert is a bad
+    argument, not a silent guess."""
+    hints = typing.get_type_hints(fn)
+    out = {}
+    for name, value in args.items():
+        tp = hints.get(name)
+        inner = [a for a in typing.get_args(tp) if a is not type(None)]
+        if typing.get_origin(tp) in (typing.Union, types.UnionType) and len(inner) == 1:
+            tp = inner[0]
+        if isinstance(value, str) and value.strip():
+            text = value.strip()
+            if tp is int:
+                value = int(text)
+            elif tp is float:
+                value = float(text)
+            elif tp is bool:
+                if text.lower() not in ("true", "false"):
+                    raise ValueError(f"{name} must be true or false")
+                value = text.lower() == "true"
+            elif tp is list or typing.get_origin(tp) is list or tp is dict or typing.get_origin(tp) is dict:
+                value = json.loads(text)
+        out[name] = value
+    return out
+
+
+def tool_schema(fn: Callable[..., Any]) -> dict[str, Any]:
+    hints = typing.get_type_hints(fn)
+    props, required = {}, []
+    for name, p in inspect.signature(fn).parameters.items():
+        sch = dict(_schema_for(hints.get(name, str)))
+        if p.default is inspect.Parameter.empty:
+            required.append(name)
+        else:
+            sch["default"] = p.default
+        props[name] = sch
+    return {"type": "object", "properties": props, "required": required}
+
+
+def tool_descriptions() -> list[dict[str, Any]]:
+    return [{"name": fn.__name__, "description": inspect.cleandoc(fn.__doc__ or ""), "inputSchema": tool_schema(fn)}
+            for fn in TOOLS]
+
+
+def _content(result: dict) -> list[dict]:
+    image = result.pop(IMAGE, None)
+    content = [{"type": "text", "text": json.dumps(result, ensure_ascii=False)}]
+    for img in image if isinstance(image, list) else [image] if image else []:
+        content.append({"type": "image", "data": img, "mimeType": "image/png"})
+    return content
+
+
+PROTOCOL_VERSION = "2025-06-18"
+
+
+def handle_request(msg: dict[str, Any]) -> dict[str, Any] | None:
+    mid, method, params = msg.get("id"), msg.get("method", ""), msg.get("params")
+    if mid is None:
+        return None
+
+    def ok(result: Any) -> dict[str, Any]:
+        return {"jsonrpc": "2.0", "id": mid, "result": result}
+
+    def err(code: int, message: str) -> dict[str, Any]:
+        return {"jsonrpc": "2.0", "id": mid, "error": {"code": code, "message": message}}
+
+    if params is None:
+        params = {}
+    elif not isinstance(params, dict):
+        return err(-32602, "params must be an object")
+    if method == "initialize":
+        return ok({"protocolVersion": params.get("protocolVersion") or PROTOCOL_VERSION,
+                   "capabilities": {"tools": {}},
+                   "serverInfo": {"name": SERVER_NAME, "version": __version__}, "instructions": INSTRUCTIONS})
+    if method == "ping":
+        return ok({})
+    if method == "tools/list":
+        return ok({"tools": tool_descriptions()})
+    if method == "tools/call":
+        name, arguments = params.get("name"), params.get("arguments")
+        if not isinstance(name, str):
+            return err(-32602, "params.name must be a string")
+        if arguments is not None and not isinstance(arguments, dict):
+            return err(-32602, "params.arguments must be an object")
+        fn = {f.__name__: f for f in TOOLS}.get(name)
+        if fn is None:
+            return err(-32602, f"unknown tool {name!r}")
+        args = arguments or {}
+        bad = set(args) - set(inspect.signature(fn).parameters)
+        if bad:
+            return ok({"content": [{"type": "text", "text": f"unknown arguments: {sorted(bad)}"}], "isError": True})
+        try:
+            result = fn(**_coerce(fn, args))
+        except (TypeError, ValueError) as exc:
+            return ok({"content": [{"type": "text", "text": f"bad arguments: {exc}"}], "isError": True})
+        is_error = "error" in result
+        return ok({"content": _content(result), "isError": is_error})
+    if method in ("resources/list", "prompts/list"):
+        return ok({method.split("/")[0]: []})
+    return err(-32601, f"method not found: {method}")
+
+
+def run_stdio(stdin: Any = None, stdout: Any = None) -> None:
+    stdin, stdout = stdin or sys.stdin, stdout or sys.stdout
+    for line in stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            msg = json.loads(line)
+        except json.JSONDecodeError:
+            resp = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "parse error"}}
+        else:
+            if not isinstance(msg, dict):
+                resp = {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "invalid request"}}
+            else:
+                try:
+                    resp = handle_request(msg)
+                except Exception as exc:  # keep the server alive
+                    resp = {"jsonrpc": "2.0", "id": msg.get("id"), "error": {"code": -32603, "message": str(exc)}}
+        if resp is not None:
+            stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
+            stdout.flush()
+
+
+def main(argv: list[str] | None = None) -> int:
+    global PROJECT
+    ap = argparse.ArgumentParser(prog="parallax-mcp", description="parallax MCP server (stdio)")
+    ap.add_argument("--project", type=Path,
+                    help="a standalone extractor folder (default: PARALLAX_PROJECT, else choose with use_extractor)")
+    ap.add_argument("--version", action="version", version=f"parallax-mcp {__version__}")
+    a = ap.parse_args(argv)
+    PROJECT = a.project
+    sys.stdin.reconfigure(encoding="utf-8")
+    sys.stdout.reconfigure(encoding="utf-8", newline="\n")
+    run_stdio()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

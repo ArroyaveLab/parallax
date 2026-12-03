@@ -1,0 +1,770 @@
+"""Projects and their extractor folders.
+
+    <location>/<project>/project.json
+    <location>/<project>/prompt/PROMPT.md, example_rows.jsonl   one prompt for the project, versioned by its hash
+    <location>/<project>/prompt/history/, rules.jsonl           the refining loop's record
+    <location>/<project>/<name>_extractor/papers/                 PDFs dropped here, and paper_list.csv
+    <location>/<project>/<name>_extractor/packets/<paper>/<A|B>/  one sealed packet per reader
+    <location>/<project>/<name>_extractor/readings/, output/, ledger.jsonl
+
+A PDF is never copied. paper_list.csv records where it is (in papers/, or a path anywhere else, such as an existing
+extraction folder) and its sha256, and every read checks the fingerprint, so a moved or changed file is refused,
+never silently swapped. A folder made before projects existed keeps its own prompt/ and still works on its own.
+
+A packet is opened with a key handed out once at packing. Only its sha256 is stored, so the key cannot be read back,
+and a reader holding one key reaches one packet.
+"""
+from __future__ import annotations
+
+import base64
+import csv
+import hashlib
+import json
+import re
+import secrets
+import shutil
+import textwrap
+from dataclasses import dataclass
+from datetime import date
+from pathlib import Path
+
+import pymupdf
+
+from . import compare as cmp
+from . import config
+from . import rows as checker
+from .state import Cause, Kind, Ledger, LedgerError, Reader, Stage
+
+RULE_START = re.compile(r"^(\d+)\. \*\*")
+PAPER_COLUMNS = ["order", "ledger_id", "set", "file", "doi", "pages", "title", "remark", "path", "sha256"]
+PROFILES = Path(__file__).resolve().parent / "profiles"
+DEFAULT_PROFILE = "oxide_thermochemistry"
+WORKING_NOTE = """\
+# How you work in this run
+
+You work only through the parallax reader tools, with the key you were given. Where the prompt below names files or
+commands, use the tool instead:
+- `text/` and copying a quote: `reader_page_text` (copy quotes from it exactly)
+- rendering and viewing a page: `reader_page_image` (zoom and clip for small print)
+- writing `output/<file>.jsonl`: `reader_write_rows`; `misprints.jsonl`: `reader_write_misprints`
+- `python check_rows.py`: `reader_check`, until it reports 0 rows with errors
+- fixing the rows it names: `reader_fix_rows`, by line number (replace or delete); never resend the whole file
+- the end of the work: `reader_finish`, with status done or partial
+There is no other reader's work, no settled file and no earlier reading for you to see. `organize.py` is not used.
+"""
+EXTRACTOR_README = """\
+# {name}
+
+An extractor folder of the parallax project {project}. Two independent readers extract every printed value of each
+paper; a reviewer settles their disagreements on the page image.
+
+- `papers/` put PDFs here (or add a PDF where it already sits); `paper_list.csv` lists each one with its fingerprint.
+  parallax never copies or changes a PDF.
+- `output/` the settled rows of each filed paper.
+- `ledger.jsonl` every step of every paper, appended, never edited by hand.
+- `packets/`, `readings/` the readers' sealed work and the comparisons; parallax manages them.
+
+The prompt is the project's, in `../prompt/PROMPT.md`.
+"""
+
+
+
+def _where_rows_stop(pk: Packet) -> str:
+    """The note an unfinished reading resumes with, from its own rows only."""
+    rows = [json.loads(x) for x in pk.output.read_text(encoding="utf-8").splitlines() if x.strip()] \
+        if pk.output.exists() else []
+    if not rows:
+        return "your reading stopped before it wrote any row; start from the beginning"
+    return (f"your reading stopped before you finished it: {len(rows)} rows written, the last at "
+            f"{rows[-1].get('location', '?')}; read your rows, then go on from where they stop")
+
+class ProjectError(ValueError):
+    pass
+
+
+def clean_rule_words(title: str, text: str) -> tuple[str, str]:
+    """The title and text as stored. The prompt gets "N. **title** text" with N chosen here, so a leading "N. " on
+    the title or text, or the title repeated in bold at the head of the text, is dropped and cannot double the
+    heading."""
+    title = re.sub(r"^\s*\d+\.\s+", "", title or "").strip().strip("*").strip()
+    text = " ".join((text or "").split())
+    text = re.sub(r"^\d+\.\s+", "", text)
+    if title and text.startswith(f"**{title}**"):
+        text = text[len(title) + 4:].strip()
+    return title, text
+
+
+def _jsonl(path: Path) -> list[dict]:
+    return [json.loads(x) for x in path.read_text(encoding="utf-8").splitlines() if x.strip()] if path.exists() else []
+
+
+def _sha(b: bytes) -> str:
+    return hashlib.sha256(b).hexdigest()
+
+
+_FINGERPRINTS: dict[tuple[str, int, int], str] = {}
+
+
+def fingerprint(path: Path) -> str:
+    """sha256 of a file, remembered while its size and modification time are unchanged."""
+    st = path.stat()
+    key = (str(path.resolve()), st.st_mtime_ns, st.st_size)
+    if key not in _FINGERPRINTS:
+        h = hashlib.sha256()
+        with path.open("rb") as f:
+            for block in iter(lambda: f.read(1 << 20), b""):
+                h.update(block)
+        _FINGERPRINTS[key] = h.hexdigest()
+    return _FINGERPRINTS[key]
+
+
+def verified(path: Path, sha: str) -> Path:
+    if not path.exists():
+        raise ProjectError(f"the PDF {path} is gone; put it back there (it was moved or deleted)")
+    if sha and fingerprint(path) != sha:
+        raise ProjectError(f"the PDF {path} has changed since it was added; parallax reads only the file it recorded")
+    return path
+
+
+# ---------------------------------------------------------------- projects
+def create_project(location: Path, name: str, prompt: Path | None = None, examples: Path | None = None,
+                   description: str = "") -> Path:
+    """A new project folder at location/name with its prompt: the given file, or the bundled default profile."""
+    folder = config.project_folder(name, Path(location))
+    if (folder / config.PROJECT_FILE).exists():
+        raise ProjectError(f"{folder} is already a parallax project")
+    if prompt is None:
+        prompt, examples = PROFILES / DEFAULT_PROFILE / "PROMPT.md", PROFILES / DEFAULT_PROFILE / "example_rows.jsonl"
+    if not Path(prompt).exists():
+        raise ProjectError(f"{prompt} does not exist")
+    (folder / "prompt").mkdir(parents=True, exist_ok=True)
+    shutil.copy2(prompt, folder / "prompt" / "PROMPT.md")
+    if examples and Path(examples).exists():
+        shutil.copy2(examples, folder / "prompt" / "example_rows.jsonl")
+    (folder / config.PROJECT_FILE).write_text(json.dumps(
+        {"name": name, "created": date.today().isoformat(), "description": description,
+         "prompt_from": str(prompt)}, indent=1), encoding="utf-8")
+    return folder
+
+
+def create_extractor(project: Path, name: str, source: Path | None = None) -> Extraction:
+    """A new extractor folder in project. source, an existing extraction folder (paper_list.csv and papers/), has
+    each of its PDFs entered where it sits, under its own ledger id; nothing is written into source."""
+    project = Path(project)
+    if not (project / config.PROJECT_FILE).exists():
+        raise ProjectError(f"{project} is not a parallax project")
+    folder = config.extractor_folder(project, name)
+    if folder.exists():
+        raise ProjectError(f"{folder} already exists")
+    for d in ("papers", "packets", "readings", "output"):
+        (folder / d).mkdir(parents=True)
+    (folder / "README.md").write_text(EXTRACTOR_README.format(name=folder.name, project=project.name),
+                                      encoding="utf-8")
+    ex = Extraction(folder)
+    if source is not None:
+        ex.add_from_folder(Path(source))
+    return ex
+
+
+def find_project(path: Path) -> Path | None:
+    path = Path(path).resolve()
+    for p in (path, *path.parents):
+        if (p / config.PROJECT_FILE).exists():
+            return p
+    return None
+
+
+@dataclass
+class Packet:
+    folder: Path
+    meta: dict
+
+    @property
+    def paper_list(self) -> dict:
+        with (self.folder / "paper_list.csv").open(encoding="utf-8-sig", newline="") as f:
+            return next(csv.DictReader(f))
+
+    @property
+    def pdf(self) -> Path:
+        if self.meta.get("pdf"):
+            return verified(Path(self.meta["pdf"]), self.meta.get("sha256", ""))
+        return self.folder / "papers" / self.paper_list["file"]  # packets made before PDFs stayed in place
+
+    @property
+    def output(self) -> Path:
+        rec = self.paper_list
+        return self.folder / "output" / f"{rec['ledger_id']}_{rec['file'][:-4]}.jsonl"
+
+    @property
+    def misprints(self) -> Path:
+        return self.folder / "misprints.jsonl"
+
+    def save_meta(self) -> None:
+        (self.folder / "meta.json").write_text(json.dumps(self.meta, indent=1), encoding="utf-8")
+
+
+class Extraction:
+    """One extractor folder: its papers, packets, comparisons and ledger. The prompt is the project's, or the folder's
+    own prompt/ for a folder made before projects."""
+
+    def __init__(self, root: Path):
+        self.root = Path(root)
+        if (self.root / "prompt" / "PROMPT.md").exists():
+            self.prompt_dir, self.project = self.root / "prompt", None
+        elif (self.root.parent / config.PROJECT_FILE).exists():
+            self.prompt_dir, self.project = self.root.parent / "prompt", self.root.parent
+        else:
+            raise ProjectError(f"{self.root} is not an extractor folder of a parallax project")
+        if not (self.prompt_dir / "PROMPT.md").exists():
+            raise ProjectError(f"{self.prompt_dir / 'PROMPT.md'} is missing")
+        self.ledger = Ledger(self.root / "ledger.jsonl")
+
+    @staticmethod
+    def create(root: Path, prompt: Path, example_rows: Path | None = None) -> Extraction:
+        """A standalone folder with its own prompt, outside any project."""
+        root = Path(root)
+        if (root / "prompt" / "PROMPT.md").exists():
+            raise ProjectError(f"{root} is already a project; its prompt is changed by editing prompt/PROMPT.md")
+        (root / "prompt").mkdir(parents=True, exist_ok=True)
+        for d in ("papers", "packets", "readings", "output"):
+            (root / d).mkdir(exist_ok=True)
+        shutil.copy2(prompt, root / "prompt" / "PROMPT.md")
+        if example_rows:
+            shutil.copy2(example_rows, root / "prompt" / "example_rows.jsonl")
+        return Extraction(root)
+
+    def siblings(self) -> list[Extraction]:
+        """Every extractor folder that shares this prompt, this one included."""
+        if self.project is None:
+            return [self]
+        return [self if f.resolve() == self.root.resolve() else Extraction(f) for f in config.extractors(self.project)]
+
+    def prompt_version(self) -> str:
+        h = hashlib.sha256()
+        for name in ("PROMPT.md", "example_rows.jsonl"):
+            p = self.prompt_dir / name
+            if p.exists():
+                h.update(p.read_bytes())
+        return h.hexdigest()[:12]
+
+    # ------------------------------------------------------------ papers
+    def papers(self) -> dict[str, dict]:
+        p = self.root / "papers" / "paper_list.csv"
+        if not p.exists():
+            return {}
+        with p.open(encoding="utf-8-sig", newline="") as f:
+            return {r["ledger_id"]: r for r in csv.DictReader(f)}
+
+    def pdf_path(self, rec: dict) -> Path:
+        path = Path(rec["path"]) if rec.get("path") else self.root / "papers" / rec["file"]
+        return verified(path, rec.get("sha256", ""))
+
+    def _write_papers(self, recs: list[dict]) -> None:
+        path = self.root / "papers" / "paper_list.csv"
+        tmp = path.with_suffix(".tmp")
+        with tmp.open("w", encoding="utf-8-sig", newline="") as f:
+            w = csv.DictWriter(f, fieldnames=PAPER_COLUMNS, extrasaction="ignore")
+            w.writeheader()
+            w.writerows(recs)
+        tmp.replace(path)
+
+    def add_paper(self, paper: str, pdf: Path, doi: str = "", title: str = "", set_: str = "") -> dict:
+        """Enter a PDF where it sits: in papers/, or anywhere else by its full path. Nothing is copied."""
+        pdf = Path(pdf).resolve()
+        if not pdf.is_file() or pdf.suffix.lower() != ".pdf":
+            raise ProjectError(f"{pdf} is not a PDF file")
+        for ex in self.siblings():
+            if paper in ex.papers():
+                raise ProjectError(f"{paper} is already entered in {ex.root.name}")
+        if any(r["file"] == pdf.name for r in self.papers().values()):
+            raise ProjectError(f"a PDF named {pdf.name} is already entered here")
+        self.ledger.allowed(Kind.LISTED, paper, "parallax", title=title)
+        with pymupdf.open(pdf) as doc:
+            pages = doc.page_count
+            title = title or (doc.metadata or {}).get("title", "") or ""
+        inside = pdf.parent == (self.root / "papers").resolve()
+        rec = {"order": len(self.papers()) + 1, "ledger_id": paper, "set": set_, "file": pdf.name, "doi": doi,
+               "pages": pages, "title": title, "remark": "", "path": "" if inside else str(pdf),
+               "sha256": fingerprint(pdf)}
+        self._write_papers([*self.papers().values(), rec])
+        self.ledger.record(Kind.LISTED, paper, "parallax", title=title)
+        return rec
+
+    def next_id(self, prefix: str = "P") -> str:
+        """The next free id prefix001, prefix002, ... across every extractor folder of the project."""
+        used = [int(m.group(1)) for ex in self.siblings() for pid in ex.papers()
+                if (m := re.fullmatch(re.escape(prefix) + r"(\d+)", pid))]
+        return f"{prefix}{max(used, default=0) + 1:03d}"
+
+    def add_inbox(self, prefix: str = "P") -> list[dict]:
+        """Enter every PDF in papers/ that is not yet listed, each with the next free id."""
+        listed = {r["file"] for r in self.papers().values()}
+        return [self.add_paper(self.next_id(prefix), pdf)
+                for pdf in sorted((self.root / "papers").glob("*.pdf"), key=lambda p: p.name.lower())
+                if pdf.name not in listed]
+
+    def add_from_folder(self, source: Path) -> list[dict]:
+        """Enter the PDFs of an existing extraction folder (paper_list.csv with ledger_id, file, doi, title; PDFs in
+        papers/) where they sit. A listed PDF that is missing is reported, not skipped silently."""
+        source = Path(source).resolve()
+        lst = source / "paper_list.csv"
+        if not lst.exists():
+            raise ProjectError(f"{source} has no paper_list.csv")
+        with lst.open(encoding="utf-8-sig", newline="") as f:
+            recs = list(csv.DictReader(f))
+        added, missing = [], []
+        for r in recs:
+            pdf = source / "papers" / r["file"]
+            if not pdf.exists():
+                missing.append(r["file"])
+                continue
+            added.append(self.add_paper(r["ledger_id"], pdf, r.get("doi", ""), r.get("title", ""), r.get("set", "")))
+        if missing:
+            (self.root / "missing_from_source.txt").write_text(
+                f"Listed in {lst} but not in its papers/ folder:\n" + "\n".join(missing) + "\n", encoding="utf-8")
+        return added
+
+    # ------------------------------------------------------------ packets
+    def pack(self, paper: str, reader: str) -> str:
+        """Build reader's sealed packet and return its key. Packing again starts a new reading with a new key; the
+        earlier packet, rows included, is moved to packets/<paper>/superseded/, never deleted."""
+        r = Reader(reader)
+        rec = self.papers().get(paper)
+        if rec is None:
+            raise ProjectError(f"{paper} is not entered; add the paper first")
+        learning = [(ex, p) for ex in self.siblings() for p in ex.ledger.papers.values() if p.stage is Stage.LEARNING]
+        if learning:
+            raise ProjectError("write the rules from the last round before packing a new reading: " + ", ".join(
+                f"{p.id} ({sum(not i.learned for i in p.items.values())} items)" for _, p in learning))
+        pdf = self.pdf_path(rec)
+        version = self.prompt_version()
+        self.ledger.allowed(Kind.PACKED, paper, "parallax", reader=r.value, prompt_version=version)
+        folder = self.root / "packets" / paper / r.value
+        kept = {}
+        if folder.exists():
+            old = folder.parent / "superseded"
+            n = 1 + max((int(d.name.split("-")[1]) for d in old.glob(f"{r.value}-*")), default=0)
+            old.mkdir(exist_ok=True)
+            folder.rename(old / f"{r.value}-{n}")
+            kept = {"superseded": f"packets/{paper}/superseded/{r.value}-{n}"}
+        (folder / "output").mkdir(parents=True)
+        with (folder / "paper_list.csv").open("w", encoding="utf-8-sig", newline="") as f:
+            w = csv.DictWriter(f, fieldnames=PAPER_COLUMNS, extrasaction="ignore")
+            w.writeheader()
+            w.writerow(rec)
+        (folder / "misprints.jsonl").write_text("", encoding="utf-8")
+        # The reader gets the prompt as it was at packing, even if a rule is added before it finishes.
+        for name in ("PROMPT.md", "example_rows.jsonl"):
+            if (self.prompt_dir / name).exists():
+                shutil.copy2(self.prompt_dir / name, folder / name)
+        key = secrets.token_urlsafe(24)
+        Packet(folder, {"paper": paper, "reader": r.value, "key_sha256": _sha(key.encode()),
+                        "prompt_version": version, "pdf": str(pdf), "sha256": rec.get("sha256", ""),
+                        "finished": None}).save_meta()
+        self.ledger.record(Kind.PACKED, paper, "parallax", reader=r.value, prompt_version=version, **kept)
+        return key
+
+    def packet(self, paper: str, reader: str) -> Packet:
+        folder = self.root / "packets" / paper / Reader(reader).value
+        if not (folder / "meta.json").exists():
+            raise ProjectError(f"{paper} reader {reader} is not packed")
+        return Packet(folder, json.loads((folder / "meta.json").read_text(encoding="utf-8")))
+
+    def reopen_reading(self, paper: str, reader: str, reason: str, by: str) -> str:
+        """Let a reader go on with its own reading before the comparison (fix rows the check names, read what a
+        partial reading left, or resume one whose agent stopped before finishing) and return its new key. The
+        reader keeps the prompt it was packed with, so the round is not mixed, and sees only its own rows and its
+        finishing note (or, for an unfinished reading, where its rows stop); the reason stays in the ledger."""
+        pk = self.packet(paper, reader)
+        self.ledger.allowed(Kind.READING_REOPENED, paper, by, reader=pk.meta["reader"], reason=reason)
+        self._keep_packed_prompt(pk)
+        unfinished = not pk.meta.get("finished")
+        if unfinished:
+            pk.meta["note"] = _where_rows_stop(pk)
+        elif not pk.meta.get("note"):
+            pk.meta["note"] = self._last_note(paper, pk.meta["reader"])
+        key = secrets.token_urlsafe(24)
+        pk.meta.update(key_sha256=_sha(key.encode()), finished=None, reopened=pk.meta.get("reopened", 0) + 1,
+                       resumed_unfinished=unfinished)
+        pk.save_meta()
+        self.ledger.record(Kind.READING_REOPENED, paper, by, reader=pk.meta["reader"], reason=reason)
+        return key
+
+    def _keep_packed_prompt(self, pk: Packet) -> None:
+        """Packets made before prompt snapshots read the current prompt; pin the one they were packed with."""
+        if (pk.folder / "PROMPT.md").exists():
+            return
+        version = pk.meta["prompt_version"]
+        if version == self.prompt_version():
+            src = self.prompt_dir / "PROMPT.md"
+        elif (self.prompt_dir / "history" / f"{version}.md").exists():
+            src = self.prompt_dir / "history" / f"{version}.md"
+        else:
+            raise ProjectError(f"the prompt {version} this reading was packed with is not kept; pack it again")
+        shutil.copy2(src, pk.folder / "PROMPT.md")
+        if (self.prompt_dir / "example_rows.jsonl").exists():
+            shutil.copy2(self.prompt_dir / "example_rows.jsonl", pk.folder / "example_rows.jsonl")
+
+    def _last_note(self, paper: str, reader: str) -> str:
+        note = ""
+        for line in self.ledger.path.read_text(encoding="utf-8").splitlines():
+            e = json.loads(line) if line.strip() else {}
+            if e.get("kind") == Kind.RETURNED.value and e.get("paper") == paper and e.get("reader") == reader:
+                note = e.get("note", "")
+        return note
+
+    def find_packet(self, key: str) -> Packet | None:
+        want = _sha(str(key).encode())
+        for meta in (self.root / "packets").glob("*/*/meta.json"):
+            m = json.loads(meta.read_text(encoding="utf-8"))
+            if secrets.compare_digest(m.get("key_sha256", ""), want):
+                return Packet(meta.parent, m)
+        return None
+
+    def open_packet(self, key: str) -> Packet:
+        pk = self.find_packet(key)
+        if pk is None:
+            raise ProjectError("no packet opens with this key")
+        return pk
+
+    # ------------------------------------------------------------ the refining loop
+    def _owner(self, item: str) -> Extraction:
+        paper = item.rsplit("-", 1)[0]
+        for ex in self.siblings():
+            if paper in ex.ledger.papers:
+                return ex
+        raise ProjectError(f"no extractor folder of this project has paper {paper}")
+
+    def add_rule(self, title: str, text: str, items: list[str], by: str, basis: str = "") -> dict:
+        """Write a new numbered rule into the prompt for disagreements settled as rule_unclear, from any extractor
+        folder of the project. The prompt before the change is kept in prompt/history/<version>.md, the rule in
+        prompt/rules.jsonl, and each item gets its rule_added event, so every rule traces to its disagreements.
+        A rule for something the comparison does not make items of (labels such as value_type or topic, a row the
+        checker refused) names its basis instead: what was seen, in which papers and rows."""
+        title, text = clean_rule_words(title, text)
+        if not title or not text:
+            raise ProjectError("a rule needs a title and its text")
+        if not items and not basis.strip():
+            raise ProjectError("a rule names the disagreements it settles, or its basis (papers and rows) if none")
+        if len(set(items)) != len(items):
+            raise ProjectError("an item is named twice")
+        owners = {iid: self._owner(iid) for iid in items}
+        for iid, ex in owners.items():
+            ex.ledger.allowed(Kind.RULE_ADDED, iid.rsplit("-", 1)[0], by, item=iid, rule="pending")
+        path = self.prompt_dir / "PROMPT.md"
+        lines = path.read_text(encoding="utf-8").split("\n")
+        starts = [(int(m.group(1)), i) for i, x in enumerate(lines) if (m := RULE_START.match(x))]
+        if not starts:
+            raise ProjectError("the prompt has no numbered rules to extend")
+        last, at = max(starts)
+        # Right after the last rule's own lines (its indented continuation), before any paragraph that follows it.
+        end = at + 1
+        while end < len(lines) and lines[end].strip() and lines[end][:1] in (" ", "\t"):
+            end += 1
+        number = last + 1
+        head = f"{number}. "
+        body = textwrap.fill(f"**{title.strip()}** {' '.join(text.split())}", width=120,
+                             initial_indent=head, subsequent_indent=" " * len(head), break_on_hyphens=False)
+        before = self.prompt_version()
+        history = self.prompt_dir / "history"
+        history.mkdir(exist_ok=True)
+        if not (history / f"{before}.md").exists():
+            shutil.copy2(path, history / f"{before}.md")
+        path.write_bytes("\n".join(lines[:end] + body.split("\n") + lines[end:]).encode("utf-8"))
+        after = self.prompt_version()
+        with (self.prompt_dir / "rules.jsonl").open("a", encoding="utf-8", newline="\n") as f:
+            f.write(json.dumps({"rule": number, "title": title.strip(), "text": " ".join(text.split()), "items": items,
+                                **({"basis": " ".join(basis.split())} if basis.strip() else {}),
+                                "by": by, "version_before": before, "version_after": after}, ensure_ascii=False) + "\n")
+        for iid, ex in owners.items():
+            ex.ledger.record(Kind.RULE_ADDED, iid.rsplit("-", 1)[0], by, item=iid, rule=str(number),
+                             prompt_version=after)
+        return {"rule": number, "version_before": before, "version_after": after}
+
+    def amend_rule(self, number: int, by: str, reason: str, title: str = "", text: str = "") -> dict:
+        """Change or withdraw a numbered rule of the prompt. With a title or text, the rule is rewritten in place
+        (the one not given is kept); with neither, it is withdrawn: its place stays, so other rules' references to
+        rule numbers still point at the same numbers, and it reads "Withdrawn". Only rules the refining loop added
+        (prompt/rules.jsonl) can be changed. The prompt before the change is kept in prompt/history/<version>.md and
+        the change, with its reason, in prompt/amendments.jsonl."""
+        if not reason.strip():
+            raise ProjectError("an amendment gives its reason")
+        log = self.prompt_dir / "rules.jsonl"
+        mine = {r["rule"]: r for r in _jsonl(log)}
+        if number not in mine:
+            raise ProjectError(f"rule {number} was not added by the refining loop (rules.jsonl); only those change")
+        path = self.prompt_dir / "PROMPT.md"
+        lines = path.read_text(encoding="utf-8").split("\n")
+        at = next((i for i, x in enumerate(lines)
+                   if (m := RULE_START.match(x)) and int(m.group(1)) == number), None)
+        if at is None:
+            raise ProjectError(f"rule {number} is not in the prompt")
+        end = at + 1
+        while end < len(lines) and lines[end].strip() and lines[end][:1] in (" ", "\t"):
+            end += 1
+        current = next((a for a in reversed(self._amendments()) if a["rule"] == number), mine[number])
+        if current.get("action") == "withdrawn":
+            raise ProjectError(f"rule {number} is already withdrawn")
+        title, text = clean_rule_words(title, text)
+        action = "amended" if (title.strip() or text.strip()) else "withdrawn"
+        new_title = title.strip() or current["title"]
+        new_text = " ".join(text.split()) or current["text"]
+        if action == "withdrawn":
+            new_title, new_text = "Withdrawn.", "This rule no longer applies; ignore it."
+        head = f"{number}. "
+        body = textwrap.fill(f"**{new_title}** {new_text}", width=120, initial_indent=head,
+                             subsequent_indent=" " * len(head), break_on_hyphens=False)
+        before = self.prompt_version()
+        history = self.prompt_dir / "history"
+        history.mkdir(exist_ok=True)
+        if not (history / f"{before}.md").exists():
+            shutil.copy2(path, history / f"{before}.md")
+        path.write_bytes("\n".join(lines[:at] + body.split("\n") + lines[end:]).encode("utf-8"))
+        after = self.prompt_version()
+        with (self.prompt_dir / "amendments.jsonl").open("a", encoding="utf-8", newline="\n") as f:
+            f.write(json.dumps({"rule": number, "action": action, "title": new_title, "text": new_text,
+                                "reason": " ".join(reason.split()), "by": by, "version_before": before,
+                                "version_after": after}, ensure_ascii=False) + "\n")
+        return {"rule": number, "action": action, "version_before": before, "version_after": after}
+
+    def _amendments(self) -> list[dict]:
+        log = self.prompt_dir / "amendments.jsonl"
+        return _jsonl(log)
+
+    def scoreboard(self) -> dict:
+        """Disagreement per prompt version over every extractor folder of the project: the share of compared lines
+        not agreed, and by cause. The loop should drive rule_unclear toward zero; reader_slip is what two
+        independent readers are there to catch."""
+        rounds: dict[str, dict] = {}
+        for ex in self.siblings():
+            for p in ex.ledger.papers.values():
+                if p.compared is None:
+                    continue
+                versions = set(p.packed.values())
+                v = versions.pop() if len(versions) == 1 else "mixed"
+                r = rounds.setdefault(v, {"prompt_version": v, "papers": [], "lines": 0, "disagreements": 0,
+                                          "unsettled": 0, "by_cause": {c.value: 0 for c in Cause}})
+                r["papers"].append(p.id)
+                r["lines"] += sum(int(p.compared.get(s, 0)) for s in cmp.STATUSES)
+                r["disagreements"] += len(p.items)
+                for i in p.items.values():
+                    if i.cause is None:
+                        r["unsettled"] += 1
+                    else:
+                        r["by_cause"][i.cause.value] += 1
+        for r in rounds.values():
+            n = r["lines"] or 1
+            r["disagreement_share"] = round(r["disagreements"] / n, 4)
+            r["rule_unclear_share"] = round(r["by_cause"]["rule_unclear"] / n, 4)
+        known = self._version_order()
+        order = [v for v in known if v in rounds] + [v for v in rounds if v not in known]
+        return {"current_prompt": self.prompt_version(), "rounds": [rounds[v] for v in order]}
+
+    def _version_order(self) -> list[str]:
+        log = self.prompt_dir / "rules.jsonl"
+        events = [*_jsonl(log), *self._amendments()]
+        nxt = {r["version_before"]: r["version_after"] for r in events}
+        starts = [v for v in nxt if v not in nxt.values()]
+        out: list[str] = []
+        for v in starts[:1]:
+            while v is not None and v not in out:
+                out.append(v)
+                v = nxt.get(v)
+        for r in events:   # anything a broken chain left out
+            out += [v for v in (r["version_before"], r["version_after"]) if v not in out]
+        return out
+
+    # ------------------------------------------------------------ comparison and review
+    def compare(self, paper: str) -> dict:
+        a, b = self.packet(paper, "A"), self.packet(paper, "B")
+        self.ledger.allowed(Kind.COMPARED, paper, "parallax", counts={"pending": 1})
+        counts, items = cmp.compare_paper(paper, a.output, b.output, self.root / "readings")
+        self.ledger.record(Kind.COMPARED, paper, "parallax", counts=counts, items=items)
+        return {"counts": counts, "disagreements": len(items)}
+
+    def item_rows(self, item_id: str) -> dict:
+        """The rows of both readers behind one disagreement: same page, same first printed number."""
+        paper = item_id.rsplit("-", 1)[0]
+        it = self.ledger.paper(paper).items.get(item_id)
+        if it is None:
+            raise ProjectError(f"{paper} has no disagreement {item_id}")
+        out = {}
+        for r in Reader:
+            rows = []
+            for line in self.packet(paper, r.value).output.read_text(encoding="utf-8").splitlines():
+                if not line.strip():
+                    continue
+                row = json.loads(line)
+                vr = cmp.value_rows_from([row], paper)[0]
+                want = it.value_b if (r is Reader.B and it.value_b) else it.value
+                if vr["pdf_page"] == it.page and cmp.first_number(vr["value_printed"]) == want:
+                    rows.append(row)
+            out[r.value] = rows
+        return {"item": item_id, "status": it.status, "page": it.page, "value": it.value,
+                **({"value_B": it.value_b} if it.value_b else {}), "rows": out}
+
+    def page_crop(self, paper: str, page: int, value: str, quote: str = "", zoom: float = 3.0) -> bytes | None:
+        """A PNG of the band of the page where the row's quote prints value, or None if the text layer finds
+        neither the quote nor the value."""
+        with pymupdf.open(self.pdf_path(self.papers()[paper])) as doc:
+            if not 1 <= page <= doc.page_count:
+                return None
+            pg = doc[page - 1]
+            r = crop_rect(pg, value, quote)
+            if r is None:
+                return None
+            band = pymupdf.Rect(pg.rect.x0, max(pg.rect.y0, r.y0 - 60), pg.rect.x1, min(pg.rect.y1, r.y1 + 60))
+            return pg.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), clip=band).tobytes("png")
+
+
+def crop_rect(pg: pymupdf.Page, value: str, quote: str = "") -> pymupdf.Rect | None:
+    """Where the row sits on the page: its quote (or the part of the quote around the value, since a long quote can
+    wrap past what the search matches), and only then the first place the number is printed."""
+    number = value.lstrip("-")
+    q = " ".join(quote.split())
+    hits = pg.search_for(q) if q else []
+    if not hits and number and number in q:
+        i = q.index(number)
+        hits = pg.search_for(q[max(0, i - 30):i + len(number) + 30].strip())
+    if not hits and number:
+        hits = pg.search_for(number)[:1]
+    if not hits:
+        return None
+    r = pymupdf.Rect(hits[0])
+    for h in hits[1:]:
+        r |= h
+    return r
+
+
+Project = Extraction  # the name before projects held extractor folders
+
+
+def all_extractions(extra: list[Path] | None = None) -> list[Extraction]:
+    """Every extractor folder of every project at the configured location, plus any standalone folders given."""
+    out = []
+    loc = config.location()
+    if loc is not None and loc.exists():
+        for proj in config.projects(loc):
+            for f in config.extractors(proj):
+                try:
+                    out.append(Extraction(f))
+                except ProjectError:
+                    continue
+    for f in extra or []:
+        if all(e.root.resolve() != Path(f).resolve() for e in out):
+            out.append(Extraction(f))
+    return out
+
+
+# ---------------------------------------------------------------- reader side
+def page_text(pk: Packet, page: int) -> str:
+    with pymupdf.open(pk.pdf) as doc:
+        if not 1 <= page <= doc.page_count:
+            raise ProjectError(f"p.{page} does not exist, the PDF has {doc.page_count} pages")
+        return doc[page - 1].get_text()
+
+
+def page_png(pk: Packet, page: int, zoom: float = 2.0, clip: list[float] | None = None) -> str:
+    """Base64 PNG of one page; clip is [x0, y0, x1, y1] as fractions of the page (0 to 1)."""
+    if not 0.5 <= zoom <= 6:
+        raise ProjectError("zoom must be between 0.5 and 6")
+    with pymupdf.open(pk.pdf) as doc:
+        if not 1 <= page <= doc.page_count:
+            raise ProjectError(f"p.{page} does not exist, the PDF has {doc.page_count} pages")
+        pg = doc[page - 1]
+        rect = None
+        if clip:
+            x0, y0, x1, y1 = clip
+            w, h = pg.rect.width, pg.rect.height
+            rect = pymupdf.Rect(x0 * w, y0 * h, x1 * w, y1 * h)
+        png = pg.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), clip=rect).tobytes("png")
+    return base64.b64encode(png).decode()
+
+
+def write_lines(pk: Packet, path: Path, records: list[dict], mode: str) -> int:
+    if pk.meta.get("finished"):
+        raise ProjectError("this reading is finished; it can no longer be changed")
+    if mode not in ("append", "replace"):
+        raise ProjectError("mode must be append or replace")
+    if not all(isinstance(r, dict) for r in records):
+        raise ProjectError("each record must be a JSON object")
+    text = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in records)
+    with path.open("w" if mode == "replace" else "a", encoding="utf-8", newline="\n") as f:
+        f.write(text)
+    return sum(1 for line in path.read_text(encoding="utf-8").splitlines() if line.strip())
+
+
+def fix_lines(pk: Packet, replace: list[dict], delete: list[int]) -> dict:
+    """Replace rows ({"line": n, "row": {...}}) and delete rows by line number (from 1, as reader_read_rows and the
+    checker count them), all or nothing. The row field is then renumbered 1, 2, ... so a deletion leaves no gap."""
+    if pk.meta.get("finished"):
+        raise ProjectError("this reading is finished; it can no longer be changed")
+    lines = [x for x in pk.output.read_text(encoding="utf-8").splitlines() if x.strip()] if pk.output.exists() else []
+    if not replace and not delete:
+        raise ProjectError("give rows to replace or lines to delete")
+    for fx in replace:
+        if not isinstance(fx, dict) or not isinstance(fx.get("line"), int) or not isinstance(fx.get("row"), dict):
+            raise ProjectError('each replacement is {"line": <number>, "row": {...}}')
+    targets = [fx["line"] for fx in replace] + list(delete)
+    if len(set(targets)) != len(targets):
+        raise ProjectError("a line is named twice")
+    if bad := [n for n in targets if not 1 <= n <= len(lines)]:
+        raise ProjectError(f"no line {bad[0]}; the file has {len(lines)} rows")
+    for fx in replace:
+        lines[fx["line"] - 1] = json.dumps(fx["row"], ensure_ascii=False)
+    gone = set(delete)
+    kept = [x for n, x in enumerate(lines, 1) if n not in gone]
+    out, number, renumbered = [], 0, 0
+    for x in kept:
+        try:
+            r = json.loads(x)
+        except json.JSONDecodeError:
+            out.append(x)  # left for the reader to replace; the checker names it
+            continue
+        if isinstance(r, dict):
+            number += 1
+            if r.get("row") != number:
+                r["row"], renumbered = number, renumbered + 1
+            x = json.dumps(r, ensure_ascii=False)
+        out.append(x)
+    pk.output.write_text("".join(x + "\n" for x in out), encoding="utf-8", newline="\n")
+    return {"rows_in_file": len(out), "replaced": len(replace), "deleted": len(gone), "renumbered": renumbered}
+
+
+def check(pk: Packet) -> dict:
+    """Run the row checker on the reader's file and misprints, against the PDF where it sits."""
+    import contextlib
+    import io
+
+    buf = io.StringIO()
+    files = [str(pk.output)] if pk.output.exists() else []
+    pdf = pk.pdf
+    with contextlib.redirect_stdout(buf):
+        checker.CACHE.clear()
+        checker.main(["--misprints", str(pk.misprints), *files], pk.folder, pdf.parent)
+    lines = buf.getvalue().splitlines()
+    errors = [x for x in lines if x.startswith("ERROR")]
+    return {"errors": len(errors), "warnings": [x for x in lines if x.startswith("WARN")], "error_lines": errors[:200],
+            "summary": lines[-1] if lines else "", "rows_file_exists": bool(files)}
+
+
+def finish(project: Extraction, pk: Packet, status: str, note: str = "") -> dict:
+    if pk.meta.get("finished"):
+        raise ProjectError("this reading is already finished")
+    if not pk.output.exists():
+        raise ProjectError("no rows written")
+    result = check(pk)
+    if status == "done" and result["errors"]:
+        raise ProjectError(f"{result['errors']} rows with errors; fix them or finish as partial with a note")
+    if status == "partial" and not note.strip():
+        raise ProjectError("a partial reading needs a note saying what is left (pages not viewed, last page done)")
+    paper, reader = pk.meta["paper"], pk.meta["reader"]
+    try:
+        project.ledger.record(Kind.RETURNED, paper, f"reader {reader}", reader=reader, status=status, note=note)
+        project.ledger.record(Kind.CHECKED, paper, "parallax", reader=reader, errors=result["errors"])
+    except LedgerError as e:
+        raise ProjectError(str(e)) from None
+    pk.meta.update(finished=status, note=note)
+    pk.save_meta()
+    return {"paper": paper, "reader": reader, "status": status, "errors": result["errors"],
+            "warnings": len(result["warnings"])}

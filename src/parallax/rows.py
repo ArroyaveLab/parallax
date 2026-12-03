@@ -1,0 +1,450 @@
+"""Check the extracted rows against the PDFs in this folder.
+
+This file also runs on its own as check_rows.py in a plain extraction folder, so it imports nothing from parallax.
+Ported from the checker of the first two-reader workflow (the "station" check_rows.py, 2026-12-02); `main` also takes the folder and, for a PDF kept elsewhere, the
+folder that holds it.
+
+    python check_rows.py              all rows in output/, and misprints.jsonl
+    python check_rows.py FILE.jsonl   one file
+    python check_rows.py --misprints misprints_batch2.jsonl [FILE.jsonl ...]   a batch's misprints, and its files
+
+ERROR lines must be fixed. WARN lines point at tables, figures and pages without a row, flat exponents, and rows whose
+page is missing from image_checked; each needs a fix or a reason in PROGRESS.md. Needs pymupdf. The row rules are those of the HEC extraction, with four checks added after the
+REE run (2026-11-30): a value_printed must be printed on its page; a value and its uncertainty never share a cell; an
+uncertainty printed next to a value must be in the row; every misprint in misprints.jsonl must quote the PDF.
+"""
+import csv
+import json
+import re
+import sys
+from pathlib import Path
+
+import pymupdf
+
+HERE = Path(__file__).resolve().parent
+KINDS = ("unit_conversion", "derivation", "figure_reading", "misprint_corrected")
+TYPES = ("measured", "calculated", "assessed_parameter", "dataset_used", "cited", "sample", "method_detail", "other")
+TOPICS = ("phase_formation", "phase_boundary", "miscibility_gap", "transformation", "ordering", "melting", "lattice_parameter",
+          "composition", "enthalpy_of_formation", "enthalpy_increment", "heat_capacity", "entropy", "activity_or_vapor",
+          "thermal_transport", "electrical", "mechanical", "density_or_microstructure", "diffusion", "synthesis", "method",
+          "thermal_expansion", "calculation", "solution_enthalpy", "gibbs_energy", "solubility", "other")
+REQUIRED = ("paper", "ledger_id", "row", "system", "value_type", "topic", "quantity", "value", "location", "image_checked")
+# Present on every row, "not stated" when the paper prints none; uncertainty_printed may be empty then. A reader who
+# leaves them out has not looked for an uncertainty at all (O149, round 9).
+UNCERTAINTY = ("uncertainty", "uncertainty_meaning")
+FIELDS = REQUIRED + ("doi", "phases", "conditions", "unit", "uncertainty", "uncertainty_meaning", "method", "source", "quote",
+                     "value_printed", "uncertainty_printed", "resolution", "note", "difference", "quote_unusable")
+# A thin or no-break space between two digits is a thousands or digit-group gap of the typesetter (2.812 8, 2 391.4),
+# not a break between two numbers; closing it for quote, page and paper alike keeps the verbatim match and lets the
+# value (2.8128) be found in the quote.
+DIGIT_GAP = re.compile(r"(?<=\d)[\u00a0\u2005\u2006\u2008\u2009\u200a\u202f](?=\d)")
+# Some text layers put an ordinary space after the decimal point of a table number ("6. 571", "31. 59", O123). Only one
+# to three digits before the point, so a year that ends a sentence ("in 1985. 3 samples") stays apart.
+DECIMAL_GAP = re.compile(r"(?<![\d.])(\d{1,3}\.) (?=\d)")
+squash = lambda s: re.sub(r"\s+", " ", DECIMAL_GAP.sub(r"\1", DIGIT_GAP.sub("", s or ""))).strip()
+numbers = lambda s: re.findall(r"\d+(?:[.,]\d+)?", str(s))
+DECIMAL_COLON = re.compile(r"(\d):(\d)")
+# The label cell of a cycle-table line (rule 172), written after a semicolon in value, as in "...; dH(4) = dH_DS(AO)". The
+# text layer gives it apart from the reaction cell, so its digits are looked for on the page, not in the quote.
+LABEL_CELL = re.compile(r";\s*(?:Δ|d|D)H[^;]*$")
+MAX_PIECES, MIN_PIECE, MIN_LAST, MAX_SPAN = 6, 8, 4, 4000
+
+
+def letters(s):
+    idx = [i for i, c in enumerate(s) if c.isalpha() and c.isascii()]
+    return "".join(s[i].lower() for i in idx), idx
+
+
+def anchored(q, raw):
+    """Places where the quote's letters occur in reading order; symbols and digits may decode differently."""
+    ql, _ = letters(q)
+    tl, tidx = letters(raw)
+    found = []
+    if len(ql) < 20:
+        return found
+    for first in [m.start() for m in re.finditer(re.escape(ql[:MIN_PIECE]), tl)][:50]:
+        pieces, start, pos = [], 0, first
+        while start < len(ql) and len(pieces) < MAX_PIECES:
+            rest = len(ql) - start
+            need = min(MIN_LAST if rest < MIN_PIECE else MIN_PIECE, rest)
+            at = tl.find(ql[start:start + need], pos)
+            if at < 0 or tidx[at] - tidx[first] > MAX_SPAN:
+                break
+            n = need
+            while start + n < len(ql) and at + n < len(tl) and tl[at + n] == ql[start + n]:
+                n += 1
+            pieces.append((at, n))
+            start, pos = start + n, at + n
+        if start == len(ql):
+            a, b = tidx[pieces[0][0]], tidx[pieces[-1][0] + pieces[-1][1] - 1]
+            found.append(raw[max(0, a - 40): b + 40])
+    return found
+
+
+def difference_problems(d, q):
+    if not isinstance(d, dict):
+        return ["difference must be a record (printed, kind, why, method)"]
+    out = []
+    if d.get("kind") not in KINDS:
+        out.append(f"difference kind must be one of {', '.join(KINDS)}")
+    if d.get("kind") == "figure_reading":
+        out.append("numbers are not read off figures here")
+    if not str(d.get("why", "")).strip():
+        out.append("difference without a reason")
+    if d.get("kind") in ("unit_conversion", "derivation") and not str(d.get("method", "")).strip():
+        out.append("conversion or derivation without the method to redo it")
+    printed = str(d.get("printed", "")).strip()
+    if not printed:
+        out.append("difference without the printed value")
+    elif q:
+        out += [f"printed number {n} not in quote" for n in numbers(printed) if n not in q]
+    return out
+
+
+def page_of(location):
+    m = re.match(r"\s*p\.?\s*(\d+)", str(location))
+    return int(m.group(1)) if m else None
+
+
+def row_problems(r, rec, paper, carried=None):
+    out = [f"missing {k}" for k in REQUIRED if r.get(k) in (None, "")]
+    out += [f"missing {k} (write 'not stated' when the paper prints none)" for k in UNCERTAINTY
+            if r.get(k) in (None, "")]
+    if r.get("uncertainty_printed") is None:
+        out.append("missing uncertainty_printed (leave it empty when the page prints none)")
+    out += [f"unknown field {k}" for k in r if k not in FIELDS]
+    if r.get("value_type") not in TYPES:
+        out.append(f"value_type {r.get('value_type')!r} not one of {', '.join(TYPES)}")
+    if r.get("topic") not in TOPICS:
+        out.append(f"topic {r.get('topic')!r} not one of {', '.join(TOPICS)}")
+    if r.get("ledger_id") != rec["ledger_id"]:
+        out.append(f"ledger_id should be {rec['ledger_id']}")
+    if (r.get("doi") or "") != rec["doi"]:
+        out.append(f"doi should be {rec['doi']!r}")
+    pg = page_of(r.get("location"))
+    if pg is None:
+        out.append("location must start with the PDF page, e.g. p.4")
+    elif not 1 <= pg <= len(paper["pages"]):
+        out.append(f"p.{pg} does not exist, the PDF has {len(paper['pages'])} pages")
+    if r.get("value_type") == "cited":
+        src = str(r.get("source", "")).strip()
+        if src.lower() in ("", "this work"):
+            out.append("cited without the cited work in source")
+        elif not re.search(r"\[\d+|\b(1[89]|20)\d\d\b", src):
+            out.append("source of a cited value needs the reference number as printed, or the authors and year")
+    if r.get("value_type") == "measured" and str(r.get("source", "")).strip().lower() != "this work":
+        out.append("measured means this work; use cited for another work's value")
+    q, value = squash(r.get("quote")), str(r.get("value", ""))
+    figure = value == "figure only"
+    if r.get("quote_unusable"):
+        if not str(r.get("value_printed", "")).strip():
+            out.append("quote_unusable without value_printed from the page image")
+        if len(str(r["quote_unusable"]).strip()) < 30:
+            out.append("quote_unusable needs the reason in words (what the text shows instead)")
+        return out, "image"
+    if not q:
+        return out + ["no quote"], "none"
+    tier, where = "verbatim", q
+    if q not in paper["raw"]:
+        windows = anchored(q, paper["raw"])
+        if not windows:
+            return out + ["quote not found in the PDF text; copy it from text/, do not retype it"], "none"
+        wanted = [] if figure else numbers(value)
+        where = next((w for w in windows if all(n in w for n in wanted)), windows[0])
+        tier = "letters"
+    where = DECIMAL_COLON.sub(r"\1.\2", where)
+    if "difference" in r:
+        out += difference_problems(r["difference"], where)
+    elif not figure:
+        label = LABEL_CELL.search(value)
+        main = value[:label.start()] if label else value
+        out += [f"number {n} not in the quote" for n in numbers(main) if n not in where]
+        if label:
+            out += label_problems(label.group(0), paper, pg)
+        if not numbers(value) and letters(value)[0] and letters(value)[0] not in letters(where)[0]:
+            out.append("the words of value are not in the quote; copy the paper's own words")
+    if not figure and r.get("value_type") in ("measured", "calculated", "cited") and not str(r.get("value_printed", "")).strip():
+        out.append("value_printed (from the page image) is empty")
+    out += printed_problems(r, paper, pg, carried)
+    return out, tier
+
+
+def label_problems(label, paper, pg):
+    if pg is None or not 1 <= pg <= len(paper["pages"]):
+        return []
+    page = squash(paper["pages"][pg - 1])
+    return [f"label number {n} is not printed on p.{pg}" for n in numbers(label) if n not in page]
+
+
+PLUS_MINUS = re.compile(r"±|\+/-|\+-|∓")
+
+
+def uncertainty_carried(rows):
+    """How many rows of each page carry each number of their value with an uncertainty, keyed (page, number)."""
+    out = {}
+    for r in rows:
+        unc = str(r.get("uncertainty_printed", "")).strip() or str(r.get("uncertainty", "")).strip()
+        if unc.lower() in ("", "not stated", "none printed"):
+            continue
+        pg = page_of(r.get("location"))
+        for n in set(numbers(str(r.get("value", "")))):
+            out[(pg, n)] = out.get((pg, n), 0) + 1
+    return out
+
+
+def printed_problems(r, paper, pg, carried=None):
+    """Checks added after the REE run: digits the page does not print, a value and its uncertainty in one cell, and an
+    uncertainty printed beside the value but missing from the row. carried is uncertainty_carried of the whole file."""
+    carried = carried or {}
+    out = []
+    vp = str(r.get("value_printed", ""))
+    if PLUS_MINUS.search(vp) and re.search(r"\d", PLUS_MINUS.split(vp, 1)[1]):
+        out.append("value_printed holds an uncertainty; put it in uncertainty_printed")
+    if pg is None or not 1 <= pg <= len(paper["pages"]) or r.get("value") == "figure only":
+        return out
+    page = DECIMAL_COLON.sub(r"\1.\2", squash(paper["pages"][pg - 1]))
+    if len(page) < 200:  # a scan: nothing to test against, the row rests on the image
+        return out
+    flat = page.replace(" ", "")
+    for n in numbers(vp):
+        if n not in page and n not in flat and n.replace(",", ".") not in flat:
+            out.append(f"value_printed number {n} is not printed on p.{pg}; copy the digits the page shows")
+    unc = str(r.get("uncertainty_printed", "")).strip() or str(r.get("uncertainty", "")).strip()
+    if unc.lower() in ("", "not stated"):
+        for n in numbers(str(r.get("value", ""))):
+            if len(n) < 3:
+                continue
+            hits = []
+            for m in re.finditer(re.escape(n) + r"(?!\d)", page):
+                after = page[m.end():m.end() + 14]
+                if re.match(r"\s*(±|\+/-|\+-)\s*\d", after) or re.match(r"\(\d+\)", after) \
+                        or re.match(r"\s*\(\d*\.\d+\)", after):
+                    hits.append(after.strip()[:10])
+            # A run value can share its digits with an average printed with its ± on the same page (14.5 beside
+            # "average 14.5 ± 3", O042). Rows of the page that already carry this number with an uncertainty
+            # account for that many printings; only a printing left over asks for one.
+            hit = hits[0] if len(hits) > carried.get((pg, n), 0) else None
+            if hit:
+                out.append(f"p.{pg} prints an uncertainty right after {n} ({hit}); put it in uncertainty_printed, "
+                           "or, if it belongs to another value, write 'none printed' there and say why in note")
+                break
+    return out
+
+
+def misprint_problems(recs, path, folder=HERE, papers=None):
+    """Every misprint must quote the PDF text, so a misprint cannot be reported without being there."""
+    if not path.exists():
+        return []
+    name = path.name
+    by_id = {r["ledger_id"]: r for r in recs.values()}
+    out = []
+    for n, line in enumerate(open(path, encoding="utf-8"), 1):
+        if not line.strip():
+            continue
+        try:
+            m = json.loads(line)
+        except json.JSONDecodeError as e:
+            out.append(f"ERROR {name}:{n} not JSON ({e})")
+            continue
+        rec = by_id.get(m.get("ledger_id"))
+        if rec is None:
+            out.append(f"ERROR {name}:{n} unknown ledger_id {m.get('ledger_id')!r}")
+            continue
+        pdf = (papers or folder / "papers") / rec["file"]
+        if pdf not in CACHE:
+            CACHE[pdf] = load(pdf)
+        paper = CACHE[pdf]
+        pg = page_of(m.get("location"))
+        if pg is None or not 1 <= pg <= len(paper["pages"]):
+            out.append(f"ERROR {name}:{n} location must start with an existing PDF page")
+            continue
+        if not str(m.get("what", "")).strip():
+            out.append(f"ERROR {name}:{n} say what is wrong in what")
+        page = squash(paper["pages"][pg - 1])
+        if m.get("image_only"):
+            if len(page) >= 200:
+                out.append(f"ERROR {name}:{n} p.{pg} has text; quote it instead of image_only")
+            continue
+        q = squash(m.get("quote"))
+        if not q:
+            out.append(f"ERROR {name}:{n} no quote")
+        elif q not in page and not anchored(q, page):
+            out.append(f"ERROR {name}:{n} quote not found on p.{pg}; a misprint must be copied from the page")
+    return out
+
+
+def table_numbers(n):
+    """A table or figure number as the paper prints it and in the other numeral system (I and 1, XII and 12)."""
+    if n.isdigit():
+        k, out = int(n), ""
+        for sym, val in (("L", 50), ("XL", 40), ("X", 10), ("IX", 9), ("V", 5), ("IV", 4), ("I", 1)):
+            while k >= val:
+                out, k = out + sym, k - val
+        return [n, out] if out else [n]
+    vals = [{"I": 1, "V": 5, "X": 10, "L": 50}.get(c) for c in n.upper()]
+    if None in vals:
+        return [n]
+    total = sum(-v if i + 1 < len(vals) and v < vals[i + 1] else v for i, v in enumerate(vals))
+    return [n, str(total)]
+
+
+END_DIGITS, END_ROMAN = r"(?!\d)", r"(?![IVXLivxl\d])"
+
+
+def coverage(rows, paper, base):
+    """Tables, figures and result pages that no row points at."""
+    text = paper["raw"]
+    caption = lambda word: {m.group(1).upper() for m in re.finditer(rf"\b{word}\s*\.?\s+([0-9]{{1,2}}|[IVX]{{1,5}})\b", text)}
+    loc = " ".join(f"{r.get('location', '')} {r.get('quantity', '')}" for r in rows)
+    out = []
+    for word, pat in (("table", "T(?:able|ABLE|ableau)"), ("figure", "F(?:ig|IG|igure|IGURE)")):
+        for n in sorted(caption(pat), key=lambda s: (len(s), s)):
+            # A panel letter may follow the number (Fig. 2a), so the number ends where its digits or numerals end.
+            if not any(re.search(rf"\b{pat}\s*\.?\s+{alt}{END_DIGITS if alt.isdigit() else END_ROMAN}", loc, re.I)
+                       for alt in table_numbers(n)):
+                out.append(f"no row points at {word} {n}")
+    seen = {page_of(r.get("location")) for r in rows}
+    forced = sorted({page_of(r.get("location")) for r in rows if r.get("quote_unusable")} - {None})
+    forced = [i for i in forced if 1 <= i <= len(paper["pages"]) and len(paper["pages"][i - 1]) >= 1500]
+    if forced:
+        out.append("quote_unusable on pages that do have text (copy the quote there if it holds the number): " + " ".join(map(str, forced)))
+    bare = [i for i, p in enumerate(paper["pages"], 1) if i not in seen and len(numbers(p)) >= 40]
+    if bare:
+        out.append("pages with many numbers and no row: " + " ".join(map(str, bare)))
+    return [f"WARN  {base}: {o}" for o in out]
+
+
+# At the start of a cell only a one-digit exponent counts, since "10-4 Pa" is a power of ten and "10-50" a range (O126).
+FLAT_TEN = re.compile(r"[x×*·]\s*10[−-]\d|^10[−-]\d(?!\d)")
+FLAT_UNIT = re.compile(r"(?<![A-Za-z^])(?:(?:cm|mol|mole|K|L|kg|dm|Pa|s|A|min|cal|m|pm)[−-]\d+|(?:cm|dm|m|pm|mol|kg)[2-4])(?![\dA-Za-z^])")
+
+
+def flat_exponents(rows, base):
+    """Powers of ten and unit exponents typed flat (10-4, cm-1, mol4) instead of 10^-4, cm^-1, mol^4."""
+    hit = []
+    for r in rows:
+        flat = any(FLAT_TEN.search(r.get(k) or "") for k in ("value", "value_printed", "uncertainty")) \
+            or FLAT_UNIT.search(r.get("unit") or "")
+        if flat:
+            hit.append(r.get("row"))
+    if not hit:
+        return []
+    shown = " ".join(map(str, hit[:12])) + (f" and {len(hit) - 12} more" if len(hit) > 12 else "")
+    return [f"WARN  {base}: flat exponent, write 10^-4 and cm^-1 (rows {shown})"]
+
+
+PAGE_LIST = re.compile(r"(?:\bpp?\.?|\bpages?)\s*(\d+(?:\s*[-–]\s*\d+)?(?:\s*(?:,|and)\s*\d+(?:\s*[-–]\s*\d+)?)*)", re.I)
+
+
+def pages_named(s):
+    """Page numbers in an image_checked entry: p.4, pp.4-6, p.4, p.5, pages 4 and 6."""
+    out = set()
+    for m in PAGE_LIST.finditer(str(s or "")):
+        for part in re.split(r"\s*(?:,|and)\s*", m.group(1)):
+            a, _, b = re.sub(r"\s", "", part).replace("–", "-").partition("-")
+            out.update(range(int(a), int(b or a) + 1))
+    return out
+
+
+def unviewed_pages(rows, base):
+    """Rows whose own page is not named in image_checked, so the image of that page was not looked at for them."""
+    miss = {}
+    for r in rows:
+        pg = page_of(r.get("location"))
+        if pg is not None and pg not in pages_named(r.get("image_checked")):
+            miss.setdefault(pg, []).append(r.get("row"))
+    if not miss:
+        return []
+    shown = "; ".join(f"p.{p} ({len(v)} rows from row {v[0]})" for p, v in sorted(miss.items()))
+    return [f"WARN  {base}: page has rows but is not in image_checked, view its image: {shown}"]
+
+
+def load(path):
+    pages =[p.get_text() for p in pymupdf.open(path)]
+    return {"pages": pages, "raw": squash("".join(pages))}
+
+
+def main(argv=None, folder=None, papers=None):
+    if hasattr(sys.stdout, "reconfigure"):  # not when parallax captures the output
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    folder = Path(folder) if folder else HERE
+    argv = sys.argv[1:] if argv is None else list(argv)
+    args = list(argv)
+    misprints = folder / "misprints.jsonl" if not args else None
+    if "--misprints" in args:
+        i = args.index("--misprints")
+        if i + 1 >= len(args):
+            sys.exit("--misprints needs a file, e.g. --misprints misprints_batch2.jsonl")
+        misprints = Path(args[i + 1])
+        misprints = misprints if misprints.is_absolute() else Path.cwd() / misprints
+        if not misprints.exists():
+            sys.exit(f"{misprints} does not exist")
+        del args[i:i + 2]
+    base = folder
+    recs = {r["file"][:-4]: r for r in csv.DictReader(open(folder / "paper_list.csv", encoding="utf-8-sig", newline=""))}
+    whole = not argv
+    files = [Path(a) for a in args] or (sorted((base / "output").glob("*.jsonl")) if whole else [])
+    total = bad = 0
+    tiers, warns = {}, []
+    for path in files:
+        rows, want = [], 1
+        parsed = []
+        for line in open(path, encoding="utf-8"):
+            try:
+                parsed.append(json.loads(line))
+            except json.JSONDecodeError:
+                pass
+        carried = uncertainty_carried(parsed)
+        for n, line in enumerate(open(path, encoding="utf-8"), 1):
+            if not line.strip():
+                continue
+            total += 1
+            try:
+                r = json.loads(line)
+            except json.JSONDecodeError as e:
+                print(f"ERROR {path.name}:{n} not JSON ({e})")
+                bad += 1
+                continue
+            rec = recs.get(r.get("paper", ""))
+            if rec is None:
+                print(f"ERROR {path.name}:{n} paper {r.get('paper')!r} is not in paper_list.csv")
+                bad += 1
+                continue
+            pdf = (papers or folder / "papers") / rec["file"]
+            if pdf not in CACHE:
+                CACHE[pdf] = load(pdf)
+            paper = CACHE[pdf]
+            problems, tier = row_problems(r, rec, paper, carried)
+            tiers[tier] = tiers.get(tier, 0) + 1
+            if path.name != f"{rec['ledger_id']}_{r['paper']}.jsonl":
+                problems.append(f"file should be named {rec['ledger_id']}_{r['paper']}.jsonl")
+            if r.get("row") != want:
+                problems.append(f"row should be {want}")
+            want += 1
+            rows.append(r)
+            if problems:
+                bad += 1
+                print(f"ERROR {path.name}:{n} " + "; ".join(problems))
+        if rows:
+            warns += coverage(rows, paper, path.name)
+            warns += flat_exponents(rows, path.name)
+            warns += unviewed_pages(rows, path.name)
+    print("\n".join(warns))
+    if misprints:
+        mp = misprint_problems(recs, misprints, folder, papers)
+        bad += len(mp)
+        if mp:
+            print("\n".join(mp))
+    done = {p.name.split("_")[0] for p in files}
+    missing = [r["ledger_id"] for r in recs.values() if r["ledger_id"] not in done]
+    print(f"{total} rows, {len(files)} files, {bad} rows with errors, {len(warns)} warnings; "
+          f"{tiers.get('letters', 0)} matched by letters, {tiers.get('image', 0)} on the page image alone")
+    if whole:
+        print("papers without a file: " + (" ".join(missing) or "none"))
+    return 1 if bad else 0
+
+
+CACHE = {}
+
+if __name__ == "__main__":
+    sys.exit(main())

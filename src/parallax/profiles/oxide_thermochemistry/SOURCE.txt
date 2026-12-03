@@ -1,0 +1,3 @@
+The oxide thermochemistry profile, rules 1 to 182, written while two independent readers extracted the measured values
+of original papers on oxide thermochemistry for ORCHID (Texas A&M University, 2026). Its rules mostly hold for any
+printed value.

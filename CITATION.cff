@@ -1,0 +1,26 @@
+cff-version: 1.2.0
+message: "If you use this software or data, please cite it as below."
+title: "parallax: two independent readers and a reviewer for extracting printed values from papers"
+type: software
+authors:
+  - family-names: "Bustamante"
+    given-names: "Michael E."
+    orcid: "https://orcid.org/0009-0009-9001-8151"
+    affiliation: "Department of Materials Science and Engineering, Texas A&M University, College Station, 77843, TX, USA"
+abstract: >-
+  parallax extracts every printed value from a scientific paper with two independent readers, compares the two
+  readings, and has a reviewer settle each disagreement on the page image. Every paper and every disagreement is
+  tracked in an append-only ledger until it is concluded, and disagreements caused by an unclear rule become new
+  numbered rules in the readers' prompt. parallax-mcp serves the same workflow to an AI agent over the Model Context
+  Protocol, with sealed reader packets so the two readings stay independent.
+keywords:
+  - data extraction
+  - scientific literature
+  - thermochemistry
+  - CALPHAD
+  - ORCHID
+  - Model Context Protocol
+license: MIT
+repository-code: "https://github.com/ArroyaveLab/parallax"
+version: "0.1.0"
+date-released: "2026-12-03"
