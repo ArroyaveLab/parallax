@@ -650,6 +650,36 @@ def file_paper(paper: str, output: str, by: str) -> dict:
     return _call(run)
 
 
+def export_orchid(contributor_name: str, output_dir: str, papers: list[str] | None = None, orcid: str = "",
+                  github: str = "", affiliation: str = "") -> dict:
+    """Convert the settled rows of filed papers (all filed papers of this extractor folder, or the ones named) into
+    ORCHID contribution records of type B and write them to output_dir: <name>.json (for orchid_contrib.py validate),
+    <name>_not_exported.jsonl (each row with the reasons ORCHID's state could not be made from it: no temperature,
+    composition, reference state or unit basis printed, and so on) and <name>_report.json. Nothing is guessed; a gap
+    is reported. Run ORCHID's own validator on the records before they go anywhere. The contributor is the person the
+    values are credited to."""
+    def run():
+        from parallax import orchid_export as ox
+        p = _project()
+        optional = {"orcid": orcid, "github": github, "affiliation": affiliation}
+        who = {"name": contributor_name, **{k: v for k, v in optional.items() if v}}
+        rows: list[dict] = []
+        done = []
+        for pp in p.ledger.papers.values():
+            if pp.filed is None or (papers and pp.id not in papers):
+                continue
+            path = Path(pp.filed)
+            if not path.exists():
+                raise pj.ProjectError(f"the filed rows of {pp.id} are gone: {path}")
+            rows += [json.loads(x) for x in path.read_text(encoding="utf-8").splitlines() if x.strip()]
+            done.append(pp.id)
+        if not done:
+            raise pj.ProjectError("no filed paper to export")
+        rep = ox.export_rows(rows, who)
+        return {"papers": done, **ox.write(rep, Path(output_dir), "parallax-orchid-b")}
+    return _call(run)
+
+
 def drop(paper: str, reason: str, by: str) -> dict:
     """Close a paper that will not be read, with the reason."""
     def run():
@@ -665,7 +695,7 @@ PROJECT_TOOLS = [setup_location, list_projects, new_project, new_extractor, use_
 REVIEWER_TOOLS = [status, add_paper, pack, pack_scout, filter_candidates, candidates, show_candidates,
                   decide_candidates, reopen_reading, compare, label_diff, items, show_item,
                   show_items, settle, settle_many, reopen, add_rule, amend_rule, rule_outcome,
-                  get_prompt, scoreboard, report, file_paper, drop]
+                  get_prompt, scoreboard, report, file_paper, export_orchid, drop]
 TOOLS = READER_TOOLS + PROJECT_TOOLS + REVIEWER_TOOLS
 
 

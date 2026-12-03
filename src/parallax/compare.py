@@ -249,7 +249,12 @@ def compare(a_rows: list[dict], b_rows: list[dict], station: bool = False) -> li
 
 
 LABEL_FIELDS = ["value_type", "topic", "system", "phases", "unit", "source", "uncertainty", "uncertainty_printed",
-                "uncertainty_meaning", "value_printed", "number_words", "qualifier_words"]
+                "uncertainty_meaning", "value_printed", "number_words", "qualifier_words", "property_code",
+                "state_temperature", "state_pressure", "state_composition", "state_reference_state", "state_reaction",
+                "state_unit_basis"]
+STATE_LABELS = {"state_temperature": "temperature_printed", "state_pressure": "pressure_printed",
+                "state_composition": "composition", "state_reference_state": "reference_state",
+                "state_reaction": "reaction", "state_unit_basis": "unit_basis"}
 
 
 def _derived(r: dict, name: str):
@@ -258,6 +263,9 @@ def _derived(r: dict, name: str):
         return sorted({w.lower() for w in NUMBER_WORDS.findall(printed)}) or None
     if name == "qualifier_words":
         return sorted({w.lower() for w in WORD.findall(printed) if not NUMBER_WORDS.fullmatch(w)}) or None
+    if name in STATE_LABELS:
+        st = r.get("state")
+        return st.get(STATE_LABELS[name]) if isinstance(st, dict) else None
     return r.get(name)
 
 

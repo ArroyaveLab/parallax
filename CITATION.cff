@@ -25,7 +25,8 @@ abstract: >-
   tracked in an append-only ledger until it is concluded, and disagreements caused by an unclear rule become new
   numbered rules in the readers' prompt. parallax-mcp serves the same workflow to an AI agent over the Model Context
   Protocol, with sealed reader packets so the two readings stay independent. A third reader, the scout, lists every
-  property of a material printed with a value without the prompt's categories; a person decides each candidate.
+  property of a material printed with a value without the prompt's categories; a person decides each candidate. Every
+  row carries the thermodynamic state the page prints, and settled rows export to ORCHID contribution records.
 keywords:
   - data extraction
   - scientific literature
@@ -35,5 +36,5 @@ keywords:
   - Model Context Protocol
 license: MIT
 repository-code: "https://github.com/ArroyaveLab/parallax"
-version: "0.2.0"
+version: "0.3.0"
 date-released: "2026-12-03"

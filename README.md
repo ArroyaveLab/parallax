@@ -35,7 +35,7 @@ range is one row), and the prompt will be split into a general reading core and 
 5. **Unclear rules become new rules.** Where both readers followed the prompt and the prompt allowed both readings, the
    reviewer writes a numbered rule, and the next paper cannot be packed until that is done.
 
-**What the rules extract.** The bundled prompt (rules 1 to 182) is written for measured thermodynamic data in papers on
+**What the rules extract.** The bundled prompt (rules 1 to 191) is written for measured thermodynamic data in papers on
 oxide chemistry: enthalpies of formation, heat capacities, entropies, solution enthalpies, transition temperatures. The
 readers write every printed number, each measured result with its uncertainty and what the paper says that uncertainty
 is, the conditions that go with it (temperature, pressure, solvent, sample composition), method details, and values
@@ -204,6 +204,30 @@ To connect the server to Claude Code, register it as an MCP server named `parall
 `claude mcp add parallax-mcp -- python -m parallax_mcp`) and copy `.claude/agents/parallax-reader.md` into
 `~/.claude/agents/` or the project's `.claude/agents/`, so the reader agent exists.
 
+## ORCHID thermodynamic states
+
+A value of a thermodynamic property means little without the state it holds in. ORCHID's contribution format
+(`contributions/SCHEMA.md` of orchid-data, type B) stores each value with its property code, temperature, pressure,
+composition, reference state and the evidence for it. Readers now write the same things, as the page prints them.
+
+- Every row carries `property_code` (one of ORCHID's codes, or `NONE` for a row that is not a value of a state) and a
+  `state` object with `temperature_printed`, `pressure_printed`, `composition`, `phase_compositions`,
+  `reference_state`, `reaction` and `unit_basis`. A key the page does not support is left out, never filled from what is
+  usual. Rules 183 to 191 of the bundled prompt say how.
+- `reader_check` holds the state to the page like the value: the digits of a printed temperature or pressure must be in
+  the quote or on the page, a state key it does not know is refused, and a coded value without a state is a warning.
+- `export_orchid` (and `parallax.orchid_export`) turns the concluded rows of a project into ORCHID type B records. It
+  converts and never guesses. Units go to ORCHID's release unit (kJ/mol of atoms, J/mol/K, K, and so on), a printed 298 K
+  becomes 298.15 K, a formula label gives the composition, and the quote is clipped to 240 characters around the value.
+  Whatever the paper does not give is listed with a code (`temperature_missing`, `reference_state_missing`,
+  `unit_basis_unstated`, `composition_mass_percent` and others) in `<name>_not_exported.jsonl` and
+  `<name>_report.json`, so a missing state is a visible gap and not a default.
+- The records are checked by ORCHID's own validator in the tests when a checkout of orchid-data is given in the
+  `ORCHID_DATA` environment variable.
+
+The state rules come from ORCHID's schema and were not produced by the refining loop. They have not yet been run on a
+real paper; settled rows from before 0.3.0 carry no state and export nothing.
+
 ## Contents
 
 | Path | What is in it |
@@ -211,9 +235,10 @@ To connect the server to Claude Code, register it as an MCP server named `parall
 | `src/parallax/state.py` | the ledger: stages, events, refusals |
 | `src/parallax/config.py` | the settings file: where projects live, names of projects and extractor folders |
 | `src/parallax/project.py` | projects, extractor folders, PDFs in place, sealed packets and keys, the loop |
-| `src/parallax/profiles/` | the bundled prompt, oxide thermochemistry (rules 1 to 182) |
+| `src/parallax/profiles/` | the bundled prompt, oxide thermochemistry (rules 1 to 191) |
 | `src/parallax/compare.py` | pairs the two readings by page and printed number |
 | `src/parallax/rows.py` | the row checker; it also runs on its own as `check_rows.py`, so it imports nothing from parallax |
+| `src/parallax/orchid_export.py` | settled rows to ORCHID type B records, with the gaps listed |
 | `src/parallax/report.py` | the one-page report |
 | `src/parallax/cli.py` | the commands above |
 | `src/parallax_mcp/server.py` | parallax-mcp |
@@ -223,9 +248,9 @@ To connect the server to Claude Code, register it as an MCP server named `parall
 
 ## Status
 
-Version 0.2.0 (2026-12) adds the scout. Version 0.1.0 was used for ten rounds of the ORCHID originals extraction: 35
+Version 0.3.0 (2026-12) adds the ORCHID thermodynamic state to every row and the export to ORCHID records. Version 0.2.0 added the scout. Version 0.1.0 was used for ten rounds of the ORCHID originals extraction: 35
 papers read by two independent readers through parallax-mcp, every disagreement settled on the page image, the prompt
-refined from 112 to 182 rules along the way. The scout has not yet been run on a real paper. 107 tests, with planted faults for the checker, the fingerprint check, the packing block, the comparison
+refined from 112 to 182 rules along the way. The scout and the state rules (183 to 191) have not yet been run on a real paper. 130 tests (two of them need a checkout of orchid-data), with planted faults for the checker, the fingerprint check, the packing block, the comparison
 lock on reopening and the renumbering of fixed rows.
 
 Next:
@@ -243,4 +268,4 @@ citation (GitHub's "Cite this repository" button):
 > Bustamante, M. E., & Arroyave, R. (2026). parallax: two independent readers and a reviewer for extracting printed
 > values from papers (Version 0.1.0) [Software]. Zenodo. https://doi.org/10.5281/zenodo.24793870
 
-The DOI above is that of Version 0.1.0; Version 0.2.0 gets its own DOI when its Zenodo record is published. The DOI 10.5281/zenodo.24793869 names all versions together and always resolves to the newest.
+The DOI above is that of Version 0.1.0; Versions 0.2.0 and 0.3.0 get their own DOI when their Zenodo record is published. The DOI 10.5281/zenodo.24793869 names all versions together and always resolves to the newest.

@@ -33,7 +33,27 @@ REQUIRED = ("paper", "ledger_id", "row", "system", "value_type", "topic", "quant
 # leaves them out has not looked for an uncertainty at all (O149, round 9).
 UNCERTAINTY = ("uncertainty", "uncertainty_meaning")
 FIELDS = REQUIRED + ("doi", "phases", "conditions", "unit", "uncertainty", "uncertainty_meaning", "method", "source", "quote",
-                     "value_printed", "uncertainty_printed", "resolution", "note", "difference", "quote_unusable")
+                     "value_printed", "uncertainty_printed", "resolution", "note", "difference", "quote_unusable",
+                     "property_code", "state")
+# The thermodynamic state of a value, as ORCHID defines it (contributions/SCHEMA.md of orchid-data): the property code,
+# and in `state` the temperature, pressure, composition, reference state, reaction and the basis of the unit. A reader
+# writes what the paper prints; parallax.orchid_export converts it and lists what the paper does not give.
+PROPERTY_CODES = ("INVARIANT_TEMPERATURE", "TRANSITION_TEMPERATURE", "PHASE_COMPOSITION", "PHASE_ASSEMBLAGE", "HM_FORM",
+                  "GM_FORM", "SM_FORM", "HM_MIX", "GM_MIX", "SM_MIX", "PARTIAL_ENTHALPY", "CHEMICAL_POTENTIAL", "CPM",
+                  "SM", "HEAT_CONTENT", "TRANSITION_ENTHALPY", "ACTIVITY", "ACTIVITY_COEFFICIENT", "EMF", "VAPOR_PRESSURE",
+                  "LATTICE_A", "LATTICE_B", "LATTICE_C", "LATTICE_ALPHA", "LATTICE_BETA", "LATTICE_GAMMA", "MOLAR_VOLUME",
+                  "BULK_MODULUS", "NONE")
+STATE_KEYS = ("temperature_printed", "pressure_printed", "composition", "phase_compositions", "reference_state",
+              "reaction", "unit_basis")
+COMPOSITION_BASES = ("mole_fraction", "atomic_percent", "mass_percent", "formula")
+UNIT_BASES = ("per mole of atoms", "per mole of formula unit", "not stated")
+TRANSITION_KINDS = ("eutectic", "peritectic", "monotectic", "syntectic", "eutectoid", "peritectoid", "monotectoid",
+                    "quasi-peritectic", "congruent melting", "congruent transformation", "polymorphic", "magnetic",
+                    "order-disorder", "critical point", "metatectic/catatectic", "other")
+STATE_NEEDED = ("HM_FORM", "GM_FORM", "SM_FORM", "HM_MIX", "GM_MIX", "SM_MIX", "PARTIAL_ENTHALPY", "CHEMICAL_POTENTIAL",
+                "CPM", "SM", "HEAT_CONTENT", "TRANSITION_ENTHALPY", "ACTIVITY", "ACTIVITY_COEFFICIENT", "EMF",
+                "VAPOR_PRESSURE", "PHASE_COMPOSITION", "LATTICE_A", "LATTICE_B", "LATTICE_C", "LATTICE_ALPHA",
+                "LATTICE_BETA", "LATTICE_GAMMA", "MOLAR_VOLUME", "BULK_MODULUS")
 # A thin or no-break space between two digits is a thousands or digit-group gap of the typesetter (2.812 8, 2 391.4),
 # not a break between two numbers; closing it for quote, page and paper alike keeps the verbatim match and lets the
 # value (2.8128) be found in the quote.
@@ -166,7 +186,77 @@ def row_problems(r, rec, paper, carried=None):
     if not figure and r.get("value_type") in ("measured", "calculated", "cited") and not str(r.get("value_printed", "")).strip():
         out.append("value_printed (from the page image) is empty")
     out += printed_problems(r, paper, pg, carried)
+    out += state_problems(r, paper, pg, where)
     return out, tier
+
+
+def _composition_problems(c, where):
+    if not isinstance(c, dict) or c.get("basis") not in COMPOSITION_BASES:
+        return [f"{where} needs basis, one of {', '.join(COMPOSITION_BASES)}"]
+    vals = c.get("values")
+    out = []
+    if not isinstance(vals, dict) or not vals:
+        out.append(f"{where}.values must be an object {{ELEMENT: number}}")
+    else:
+        for el, v in vals.items():
+            if not isinstance(v, (int, float)) or isinstance(v, bool) or v < 0:
+                out.append(f"{where}.values.{el} must be a number as printed, not negative")
+    return out
+
+
+def state_problems(r, paper, pg, q):
+    """Checks on the thermodynamic state a row carries: the property code, the state object and the digits it prints.
+    Nothing here is required; the WARN lines of the checker say where a state is missing."""
+    out = []
+    code = r.get("property_code")
+    if code is not None and code not in PROPERTY_CODES:
+        out.append(f"property_code {code!r} not one of {', '.join(PROPERTY_CODES)}")
+    st = r.get("state")
+    if st is None:
+        return out
+    if not isinstance(st, dict):
+        return out + ["state must be an object"]
+    out += [f"unknown state field {k}" for k in st if k not in STATE_KEYS]
+    page = DECIMAL_COLON.sub(r"\1.\2", squash(paper["pages"][pg - 1])) if pg and 1 <= pg <= len(paper["pages"]) else ""
+    for k in ("temperature_printed", "pressure_printed"):
+        v = st.get(k)
+        if v is None:
+            continue
+        if not isinstance(v, str) or not v.strip():
+            out.append(f"state.{k} is the text as printed, or 'not printed'")
+        elif v.strip().lower() != "not printed" and len(page) >= 200:
+            flat = page.replace(" ", "")
+            for n in numbers(v):
+                if n not in q and n not in page and n not in flat:
+                    out.append(f"state.{k} number {n} is neither in the quote nor printed on p.{pg}")
+    if "composition" in st and st["composition"] is not None:
+        out += _composition_problems(st["composition"], "state.composition")
+    for i, pc in enumerate(st.get("phase_compositions") or []):
+        if not isinstance(pc, dict) or not pc.get("phase"):
+            out.append(f"state.phase_compositions[{i}] needs phase, basis and values")
+        else:
+            out += _composition_problems(pc, f"state.phase_compositions[{i}]")
+    rs = st.get("reference_state")
+    if rs is not None and not (isinstance(rs, dict) and rs and all(isinstance(v, str) and v.strip() for v in rs.values())):
+        out.append("state.reference_state is {ELEMENT: phase as printed}, or {'printed': text} when the paper names no phase")
+    rx = st.get("reaction")
+    if rx is not None:
+        if not isinstance(rx, dict) or not str(rx.get("printed", "")).strip():
+            out.append("state.reaction needs printed (and type)")
+        elif rx.get("type") is not None and rx["type"] not in TRANSITION_KINDS:
+            out.append(f"state.reaction.type not one of {', '.join(TRANSITION_KINDS)}")
+    ub = st.get("unit_basis")
+    if ub is not None and ub not in UNIT_BASES:
+        out.append(f"state.unit_basis not one of {', '.join(UNIT_BASES)}")
+    return out
+
+
+def state_warnings(r):
+    """A value of a thermodynamic property without its state: the export cannot make an ORCHID record from it."""
+    code = r.get("property_code")
+    if code in STATE_NEEDED and not isinstance(r.get("state"), dict):
+        return ["property_code " + code + " without a state (temperature, composition, reference state, unit basis)"]
+    return []
 
 
 def label_problems(label, paper, pg):
@@ -422,6 +512,7 @@ def main(argv=None, folder=None, papers=None):
                 problems.append(f"row should be {want}")
             want += 1
             rows.append(r)
+            warns += [f"WARN {path.name}:{n} {w}" for w in state_warnings(r)]
             if problems:
                 bad += 1
                 print(f"ERROR {path.name}:{n} " + "; ".join(problems))

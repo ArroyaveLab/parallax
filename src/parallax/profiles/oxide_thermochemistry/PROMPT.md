@@ -653,6 +653,48 @@ convert, average, round or summarize.
 182. **The year of a standard table is no row** A year that names the edition of a standard table or recommendation the
      paper uses ("the 1979 atomic mass of Y", the 1975 atomic weights, CODATA 1989) is the year of a cited work (rule
      16, years of cited works are no rows). It is no row; name the table in `method` or `note` of the value it adjusts.
+183. **Every value of a property carries `property_code`.** Write `property_code` on every row: one of
+     INVARIANT_TEMPERATURE, TRANSITION_TEMPERATURE, PHASE_COMPOSITION, PHASE_ASSEMBLAGE, HM_FORM, GM_FORM, SM_FORM,
+     HM_MIX, GM_MIX, SM_MIX, PARTIAL_ENTHALPY, CHEMICAL_POTENTIAL, CPM, SM, HEAT_CONTENT, TRANSITION_ENTHALPY, ACTIVITY,
+     ACTIVITY_COEFFICIENT, EMF, VAPOR_PRESSURE, LATTICE_A, LATTICE_B, LATTICE_C, LATTICE_ALPHA, LATTICE_BETA,
+     LATTICE_GAMMA, MOLAR_VOLUME, BULK_MODULUS, or NONE for a row that is not a value of a state (a sample, a method
+     detail, a condition, a year, a cited work). A formation enthalpy from the elements is HM_FORM; an enthalpy of
+     reaction from oxides or other compounds, a drop solution or solution enthalpy has no code here and is NONE. The
+     code names what the paper says the value is, never what it would be after a conversion.
+184. **`state` is what the page prints about the value, nothing else.** A row with a property code other than NONE
+     carries `state`, an object with the keys below. Every key that the page does not support is left out, and a missing
+     key is better than a guessed one. Never fill `state` from what is usual, from another paper or from the property's
+     standard conditions. The keys: `temperature_printed`, `pressure_printed`, `composition`, `phase_compositions`,
+     `reference_state`, `reaction`, `unit_basis`.
+185. **`state.temperature_printed` is the temperature of the value, as printed.** The temperature at which the value
+     holds, with its unit, as the table heading, caption, row label or sentence prints it (`298.15 K`, `25 °C`, `1273
+     K`). A statement that covers a whole table or paper (all measurements at 298 K) is used for each value it covers,
+     and `note` says where it is printed. Where the page gives no temperature for the value, write `not printed`. A
+     transition or invariant temperature is the value itself and needs no `temperature_printed`. A range is copied as
+     the range.
+186. **`state.pressure_printed` only when the page prints one.** As printed with its unit. Do not write 1 atm because it
+     is usual; leave the key out.
+187. **`state.composition` is the composition of the sample or phase, as printed.** `{"basis": ..., "values": {"Ta":
+     58.0, "C": 42.0}, "printed": "..."}` with `basis` one of `mole_fraction`, `atomic_percent`, `mass_percent`,
+     `formula`. The values are the numbers the page prints, keyed by element symbol; never convert between bases and
+     never complete a composition the page leaves out. For a stoichiometric compound whose formula is the composition,
+     use `formula` with the counts of the printed formula (`TaC0.724` gives Ta 1, C 0.724). `phase_compositions` is a
+     list of `{"phase": ..., "basis": ..., "values": {...}}` for the compositions of coexisting phases.
+188. **`state.reference_state` is the phase of each element the value is relative to, as printed.** `{"C": "graphite",
+     "Ta": "bcc"}` when the page names the phase of each element, or `{"printed": "<the words>"}` when it only says (the
+     elements in their standard states). Write it for formation, mixing and partial quantities and chemical potentials.
+     Never fill it from knowledge of the elements.
+189. **`state.unit_basis` says what one mole is.** `per mole of atoms`, `per mole of formula unit` or `not stated`, from
+     the unit, column heading, caption or sentence only, never from the size of the number. An energy in kJ/mol or
+     kcal/mol with no stated basis is `not stated`.
+190. **`state.reaction` for an invariant reaction or transition.** `{"printed": "L = TaC + C", "type": "eutectic"}`, the
+     reaction as printed and its class, one of eutectic, peritectic, monotectic, syntectic, eutectoid, peritectoid,
+     monotectoid, quasi-peritectic, congruent melting, congruent transformation, polymorphic, magnetic, order-disorder,
+     critical point, metatectic/catatectic, other. Leave `type` out when the page does not say. The phases taking part
+     go in `phases` as printed.
+191. **The state is checked like the value.** The digits of `temperature_printed` and `pressure_printed` must be in the
+     quote or printed on the page, and `reader_check` refuses a `state` key it does not know. A coded value without a
+     `state` is a warning: say in `note` why the page gives none.
 
 Three slips seen in earlier runs, each of which fails the paper: reading a table from the text layer and calling it read;
 marking a paper `done` with pages not viewed; leaving a long table unfinished.
@@ -723,7 +765,7 @@ An auxiliary value the authors take from another work is `cited`, with that work
 ## One row
 
 ```json
-{"paper": "<file name without .pdf>", "ledger_id": "<from paper_list>", "doi": "<from paper_list>", "row": 1, "system": "La-O", "value_type": "measured", "topic": "enthalpy_of_formation", "quantity": "<what the value is, in words>", "phases": ["<as printed>"], "conditions": "<reaction, temperature, solvent, as printed>", "value": "<as the PDF text gives it>", "unit": "<as printed>", "uncertainty": "<as printed, or not stated>", "uncertainty_meaning": "<as printed, or not stated>", "method": "<how it was measured or calculated>", "source": "this work", "location": "p.4, Table 2, row 3", "quote": "<copied from text/>", "value_printed": "<the value alone, as the page image shows it>", "uncertainty_printed": "<the uncertainty alone, as the page image shows it>", "image_checked": "p.4", "resolution": "", "note": ""}
+{"paper": "<file name without .pdf>", "ledger_id": "<from paper_list>", "doi": "<from paper_list>", "row": 1, "system": "La-O", "value_type": "measured", "topic": "enthalpy_of_formation", "quantity": "<what the value is, in words>", "phases": ["<as printed>"], "conditions": "<reaction, temperature, solvent, as printed>", "value": "<as the PDF text gives it>", "unit": "<as printed>", "uncertainty": "<as printed, or not stated>", "uncertainty_meaning": "<as printed, or not stated>", "method": "<how it was measured or calculated>", "source": "this work", "location": "p.4, Table 2, row 3", "quote": "<copied from text/>", "value_printed": "<the value alone, as the page image shows it>", "uncertainty_printed": "<the uncertainty alone, as the page image shows it>", "image_checked": "p.4", "resolution": "", "note": "", "property_code": "<ORCHID code, or NONE>", "state": {"temperature_printed": "<as printed>", "reference_state": {"<El>": "<phase as printed>"}, "unit_basis": "per mole of atoms | per mole of formula unit | not stated"}}
 ```
 
 - `row`: 1, 2, 3 within the paper. `location` starts with the PDF page (p.1 is the first page of the file).

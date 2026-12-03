@@ -13,7 +13,7 @@
       "orcid": "0000-0001-7548-8686"
     }
   ],
-  "description": "<p>parallax extracts every printed value from a scientific paper with two independent readers, compares the two readings, and has a reviewer settle each disagreement on the page image. Every paper and every disagreement is tracked in an append-only ledger until it is concluded, and disagreements caused by an unclear rule become new numbered rules in the readers' prompt.</p><p>parallax-mcp serves the same workflow to an AI agent over the Model Context Protocol, with sealed reader packets so the two readings stay independent. The bundled prompt (oxide thermochemistry, rules 1 to 182) was refined over ten rounds of the ORCHID originals extraction at Texas A&amp;M University.</p><p>A scout, a third reader that lists every property of a material printed with a value without the prompt's categories, finds what the two readers were not looking for; the user decides each candidate and the relevant ones become prompt rules.</p><p>Code under the MIT license; the bundled prompt, example rows and notebook outputs under CC BY 4.0.</p>",
+  "description": "<p>parallax extracts every printed value from a scientific paper with two independent readers, compares the two readings, and has a reviewer settle each disagreement on the page image. Every paper and every disagreement is tracked in an append-only ledger until it is concluded, and disagreements caused by an unclear rule become new numbered rules in the readers' prompt.</p><p>parallax-mcp serves the same workflow to an AI agent over the Model Context Protocol, with sealed reader packets so the two readings stay independent. The bundled prompt (oxide thermochemistry, rules 1 to 191) was refined over ten rounds of the ORCHID originals extraction at Texas A&amp;M University.</p><p>A scout, a third reader that lists every property of a material printed with a value without the prompt's categories, finds what the two readers were not looking for; the user decides each candidate and the relevant ones become prompt rules.</p><p>Every row also carries the thermodynamic state the page prints (property code, temperature, pressure, composition, reference state, unit basis), and settled rows export to ORCHID contribution records (type B), with every missing piece of state listed as a gap and never guessed.</p><p>Code under the MIT license; the bundled prompt, example rows and notebook outputs under CC BY 4.0.</p>",
   "license": "MIT",
   "keywords": [
     "data extraction",
@@ -23,7 +23,7 @@
     "ORCHID",
     "Model Context Protocol"
   ],
-  "version": "0.2.0",
+  "version": "0.3.0",
   "language": "eng",
   "related_identifiers": [
     {
