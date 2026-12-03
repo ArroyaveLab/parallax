@@ -33,11 +33,13 @@ import pymupdf
 from . import compare as cmp
 from . import config
 from . import rows as checker
-from .state import Cause, Kind, Ledger, LedgerError, Reader, Stage
+from . import scout as sc
+from .state import Cause, Decision, Kind, Ledger, LedgerError, Reader, Stage
 
 RULE_START = re.compile(r"^(\d+)\. \*\*")
 PAPER_COLUMNS = ["order", "ledger_id", "set", "file", "doi", "pages", "title", "remark", "path", "sha256"]
 PROFILES = Path(__file__).resolve().parent / "profiles"
+SCOUT_PROFILE = PROFILES / "scout"
 DEFAULT_PROFILE = "oxide_thermochemistry"
 WORKING_NOTE = """\
 # How you work in this run
@@ -328,44 +330,62 @@ class Extraction:
     def pack(self, paper: str, reader: str) -> str:
         """Build reader's sealed packet and return its key. Packing again starts a new reading with a new key; the
         earlier packet, rows included, is moved to packets/<paper>/superseded/, never deleted."""
-        r = Reader(reader)
+        scout = reader == "S"
+        r = None if scout else Reader(reader)
+        label = "S" if scout else r.value
         rec = self.papers().get(paper)
         if rec is None:
             raise ProjectError(f"{paper} is not entered; add the paper first")
-        learning = [(ex, p) for ex in self.siblings() for p in ex.ledger.papers.values() if p.stage is Stage.LEARNING]
+        learning = [(ex, p) for ex in self.siblings() for p in ex.ledger.papers.values()
+                    if p.stage in (Stage.LEARNING, Stage.DECIDING)]
         if learning:
-            raise ProjectError("write the rules from the last round before packing a new reading: " + ", ".join(
-                f"{p.id} ({sum(not i.learned for i in p.items.values())} items)" for _, p in learning))
+            def waiting(p):
+                if p.stage is Stage.LEARNING:
+                    return f"{p.id} ({sum(not i.learned for i in p.items.values())} items)"
+                return f"{p.id} ({p.next_action()})"
+
+            raise ProjectError("write the rules from the last round before packing a new reading (and take the "
+                               "user's decisions on scout candidates): " + ", ".join(waiting(p) for _, p in learning))
         pdf = self.pdf_path(rec)
         version = self.prompt_version()
-        self.ledger.allowed(Kind.PACKED, paper, "parallax", reader=r.value, prompt_version=version)
-        folder = self.root / "packets" / paper / r.value
+        event = Kind.SCOUT_PACKED if scout else Kind.PACKED
+        self.ledger.allowed(event, paper, "parallax", **({} if scout else {"reader": label}), prompt_version=version)
+        folder = self.root / "packets" / paper / label
         kept = {}
         if folder.exists():
             old = folder.parent / "superseded"
-            n = 1 + max((int(d.name.split("-")[1]) for d in old.glob(f"{r.value}-*")), default=0)
+            n = 1 + max((int(d.name.split("-")[1]) for d in old.glob(f"{label}-*")), default=0)
             old.mkdir(exist_ok=True)
-            folder.rename(old / f"{r.value}-{n}")
-            kept = {"superseded": f"packets/{paper}/superseded/{r.value}-{n}"}
+            folder.rename(old / f"{label}-{n}")
+            kept = {"superseded": f"packets/{paper}/superseded/{label}-{n}"}
         (folder / "output").mkdir(parents=True)
         with (folder / "paper_list.csv").open("w", encoding="utf-8-sig", newline="") as f:
             w = csv.DictWriter(f, fieldnames=PAPER_COLUMNS, extrasaction="ignore")
             w.writeheader()
             w.writerow(rec)
         (folder / "misprints.jsonl").write_text("", encoding="utf-8")
-        # The reader gets the prompt as it was at packing, even if a rule is added before it finishes.
-        for name in ("PROMPT.md", "example_rows.jsonl"):
-            if (self.prompt_dir / name).exists():
-                shutil.copy2(self.prompt_dir / name, folder / name)
+        # The reader gets the prompt as it was at packing, even if a rule is added before it finishes. The scout never
+        # gets the project's prompt: it reads for any value, not for the prompt's categories.
+        if scout:
+            own = self.prompt_dir / "SCOUT.md"
+            shutil.copy2(own if own.exists() else SCOUT_PROFILE / "PROMPT.md", folder / "PROMPT.md")
+            own_examples = self.prompt_dir / "scout_example_rows.jsonl"
+            shutil.copy2(own_examples if own_examples.exists() else SCOUT_PROFILE / "example_rows.jsonl",
+                         folder / "example_rows.jsonl")
+        else:
+            for name in ("PROMPT.md", "example_rows.jsonl"):
+                if (self.prompt_dir / name).exists():
+                    shutil.copy2(self.prompt_dir / name, folder / name)
         key = secrets.token_urlsafe(24)
-        Packet(folder, {"paper": paper, "reader": r.value, "key_sha256": _sha(key.encode()),
+        Packet(folder, {"paper": paper, "reader": label, "key_sha256": _sha(key.encode()),
                         "prompt_version": version, "pdf": str(pdf), "sha256": rec.get("sha256", ""),
                         "finished": None}).save_meta()
-        self.ledger.record(Kind.PACKED, paper, "parallax", reader=r.value, prompt_version=version, **kept)
+        self.ledger.record(event, paper, "parallax", **({} if scout else {"reader": label}), prompt_version=version,
+                           **kept)
         return key
 
     def packet(self, paper: str, reader: str) -> Packet:
-        folder = self.root / "packets" / paper / Reader(reader).value
+        folder = self.root / "packets" / paper / (reader if reader == "S" else Reader(reader).value)
         if not (folder / "meta.json").exists():
             raise ProjectError(f"{paper} reader {reader} is not packed")
         return Packet(folder, json.loads((folder / "meta.json").read_text(encoding="utf-8")))
@@ -435,7 +455,8 @@ class Extraction:
                 return ex
         raise ProjectError(f"no extractor folder of this project has paper {paper}")
 
-    def add_rule(self, title: str, text: str, items: list[str], by: str, basis: str = "") -> dict:
+    def add_rule(self, title: str, text: str, items: list[str], by: str, basis: str = "",
+                 candidates: list[str] | None = None) -> dict:
         """Write a new numbered rule into the prompt for disagreements settled as rule_unclear, from any extractor
         folder of the project. The prompt before the change is kept in prompt/history/<version>.md, the rule in
         prompt/rules.jsonl, and each item gets its rule_added event, so every rule traces to its disagreements.
@@ -444,13 +465,18 @@ class Extraction:
         title, text = clean_rule_words(title, text)
         if not title or not text:
             raise ProjectError("a rule needs a title and its text")
-        if not items and not basis.strip():
-            raise ProjectError("a rule names the disagreements it settles, or its basis (papers and rows) if none")
-        if len(set(items)) != len(items):
-            raise ProjectError("an item is named twice")
+        candidates = candidates or []
+        if not items and not candidates and not basis.strip():
+            raise ProjectError("a rule names the disagreements or scout candidates it settles, or its basis (papers "
+                               "and rows) if none")
+        if len(set(items)) != len(items) or len(set(candidates)) != len(candidates):
+            raise ProjectError("an item or candidate is named twice")
         owners = {iid: self._owner(iid) for iid in items}
         for iid, ex in owners.items():
             ex.ledger.allowed(Kind.RULE_ADDED, iid.rsplit("-", 1)[0], by, item=iid, rule="pending")
+        cand_owners = {cid: self._owner(cid) for cid in candidates}
+        for cid, ex in cand_owners.items():
+            ex.ledger.allowed(Kind.CANDIDATE_RULE_ADDED, cid.rsplit("-", 1)[0], by, candidate=cid, rule="pending")
         path = self.prompt_dir / "PROMPT.md"
         lines = path.read_text(encoding="utf-8").split("\n")
         starts = [(int(m.group(1)), i) for i, x in enumerate(lines) if (m := RULE_START.match(x))]
@@ -474,11 +500,17 @@ class Extraction:
         after = self.prompt_version()
         with (self.prompt_dir / "rules.jsonl").open("a", encoding="utf-8", newline="\n") as f:
             f.write(json.dumps({"rule": number, "title": title.strip(), "text": " ".join(text.split()), "items": items,
+                                **({"candidates": candidates} if candidates else {}),
                                 **({"basis": " ".join(basis.split())} if basis.strip() else {}),
                                 "by": by, "version_before": before, "version_after": after}, ensure_ascii=False) + "\n")
         for iid, ex in owners.items():
             ex.ledger.record(Kind.RULE_ADDED, iid.rsplit("-", 1)[0], by, item=iid, rule=str(number),
                              prompt_version=after)
+        for cid, ex in cand_owners.items():
+            ex.ledger.record(Kind.CANDIDATE_RULE_ADDED, cid.rsplit("-", 1)[0], by, candidate=cid, rule=str(number),
+                             prompt_version=after)
+        for pid in {cid.rsplit("-", 1)[0] for cid in candidates}:
+            self.write_candidates(pid)
         return {"rule": number, "version_before": before, "version_after": after}
 
     def amend_rule(self, number: int, by: str, reason: str, title: str = "", text: str = "") -> dict:
@@ -552,10 +584,26 @@ class Extraction:
                         r["unsettled"] += 1
                     else:
                         r["by_cause"][i.cause.value] += 1
+                if p.candidates is not None:
+                    z = r.setdefault("scout", {"papers": 0, "candidates": 0, "covered": 0, "relevant": 0,
+                                               "not_relevant": 0, "undecided": 0})
+                    z["papers"] += 1
+                    z["candidates"] += len(p.candidates)
+                    for c in p.candidates.values():
+                        if c.covered:
+                            z["covered"] += 1
+                        elif c.decision is Decision.RELEVANT:
+                            z["relevant"] += 1
+                        elif c.decision is Decision.NOT_RELEVANT:
+                            z["not_relevant"] += 1
+                        else:
+                            z["undecided"] += 1
         for r in rounds.values():
             n = r["lines"] or 1
             r["disagreement_share"] = round(r["disagreements"] / n, 4)
             r["rule_unclear_share"] = round(r["by_cause"]["rule_unclear"] / n, 4)
+            if "scout" in r:   # values the user wants that the pair, reading to this prompt, did not look for
+                r["scout"]["relevant_share"] = round(r["scout"]["relevant"] / n, 4)
         known = self._version_order()
         order = [v for v in known if v in rounds] + [v for v in rounds if v not in known]
         return {"current_prompt": self.prompt_version(), "rounds": [rounds[v] for v in order]}
@@ -581,6 +629,85 @@ class Extraction:
         counts, items = cmp.compare_paper(paper, a.output, b.output, self.root / "readings")
         self.ledger.record(Kind.COMPARED, paper, "parallax", counts=counts, items=items)
         return {"counts": counts, "disagreements": len(items)}
+
+    # ------------------------------------------------------------ the scout and the user's decisions
+    def scout_rows(self, paper: str) -> list[dict]:
+        return _jsonl(self.packet(paper, "S").output)
+
+    def filter_candidates(self, paper: str) -> dict:
+        """Match the scout's candidates against both readers' rows. A candidate that prints the same value on the same
+        page with a matching quote is linked to the pair row(s) (covered); every other one waits for the user.
+        Nothing is dropped."""
+        a, b = self.packet(paper, "A"), self.packet(paper, "B")
+        rows = self.scout_rows(paper)
+        found = sc.match(rows, _jsonl(a.output), _jsonl(b.output))
+        cands = [{"id": sc.candidate_id(paper, int(r["row"])), "page": str(checker.page_of(r["location"]) or ""),
+                  "material": r["material"], "property": r["property"],
+                  "value": f"{r['value_printed']} {r.get('unit', '')}".strip(), "covered_by": r["covered_by"]}
+                 for r in found]
+        self.ledger.record(Kind.CANDIDATES_FILTERED, paper, "parallax", candidates=cands)
+        self.write_candidates(paper)
+        covered = sum(bool(c["covered_by"]) for c in cands)
+        return {"paper": paper, "candidates": len(cands), "covered": covered, "open": len(cands) - covered}
+
+    def write_candidates(self, paper: str) -> Path:
+        """scout/<paper>.jsonl: every scout row with its links to the pair and the user's decision, rewritten after
+        each change, so what was found, linked and decided is readable without the ledger."""
+        pp = self.ledger.paper(paper)
+        out = self.root / "scout" / f"{paper}.jsonl"
+        out.parent.mkdir(exist_ok=True)
+        lines = []
+        for r in self.scout_rows(paper):
+            c = (pp.candidates or {}).get(sc.candidate_id(paper, int(r["row"])))
+            if c is None:
+                continue
+            lines.append(json.dumps({**r, "candidate": c.id, "covered_by": c.covered_by,
+                                     "decision": c.decision.value if c.decision else None, "reason": c.reason,
+                                     "user_words": c.user_words, "rule": c.rule}, ensure_ascii=False))
+        out.write_text("".join(x + "\n" for x in lines), encoding="utf-8", newline="\n")
+        return out
+
+    def candidate_groups(self, paper: str, include_covered: bool = False) -> list[dict]:
+        """The scout's candidates of a paper grouped by property, for the user to decide a group at a time. Each
+        candidate shows its value, material, page and quote, so the group is judged on what it holds."""
+        pp = self.ledger.paper(paper)
+        if pp.candidates is None:
+            raise ProjectError(f"{paper} has no filtered scout candidates yet")
+        by_prop: dict[str, list[dict]] = {}
+        for r in self.scout_rows(paper):
+            c = pp.candidates.get(sc.candidate_id(paper, int(r["row"])))
+            if c is None or (c.covered and not include_covered):
+                continue
+            key = " ".join(str(r["property"]).lower().split())
+            by_prop.setdefault(key, []).append({
+                "id": c.id, "material": r["material"], "value": f"{r['value_printed']} {r.get('unit', '')}".strip(),
+                "page": c.page, "quote": r["quote"], "source": r.get("source", ""),
+                "conditions": r.get("conditions", ""), "note": r.get("note", ""),
+                "covered_by": c.covered_by, "decision": c.decision.value if c.decision else None,
+                **({"reason": c.reason} if c.reason else {}), **({"rule": c.rule} if c.rule else {})})
+        return [{"property": k, "count": len(v), "candidates": v} for k, v in
+                sorted(by_prop.items(), key=lambda kv: (-len(kv[1]), kv[0]))]
+
+    def decide_candidates(self, ids: list[str], decision: str, user_words: str, by: str, reason: str = "") -> dict:
+        """Record the user's decision on scout candidates. user_words is what the user said, kept in the ledger as
+        the record that the decision is theirs; the tool cannot check who is asking, so it is never left empty."""
+        Decision(decision)
+        if not ids or len(set(ids)) != len(ids):
+            raise ProjectError("give each candidate once")
+        if not user_words.strip():
+            raise ProjectError("a decision on a candidate carries the user's own words")
+        for cid in ids:
+            self.ledger.allowed(Kind.CANDIDATE_DECIDED, cid.rsplit("-", 1)[0], by, candidate=cid, decision=decision,
+                                reason=reason, user_words=user_words)
+        for cid in ids:
+            self.ledger.record(Kind.CANDIDATE_DECIDED, cid.rsplit("-", 1)[0], by, candidate=cid, decision=decision,
+                               reason=reason, user_words=user_words)
+        papers = {cid.rsplit("-", 1)[0] for cid in ids}
+        for pid in papers:
+            self.write_candidates(pid)
+        return {"decided": len(ids), "decision": decision,
+                "stages": {x: self.ledger.paper(x).stage.value for x in papers},
+                "next": {x: self.ledger.paper(x).next_action() for x in papers}}
 
     def item_rows(self, item_id: str) -> dict:
         """The rows of both readers behind one disagreement: same page, same first printed number."""
@@ -736,6 +863,11 @@ def check(pk: Packet) -> dict:
     import contextlib
     import io
 
+    if pk.meta["reader"] == "S":
+        if not pk.output.exists():
+            return {"errors": 0, "warnings": [], "error_lines": [], "summary": "no candidates written",
+                    "rows_file_exists": False}
+        return sc.check_file(pk.output, pk.paper_list, pk.pdf)
     buf = io.StringIO()
     files = [str(pk.output)] if pk.output.exists() else []
     pdf = pk.pdf
@@ -759,6 +891,15 @@ def finish(project: Extraction, pk: Packet, status: str, note: str = "") -> dict
     if status == "partial" and not note.strip():
         raise ProjectError("a partial reading needs a note saying what is left (pages not viewed, last page done)")
     paper, reader = pk.meta["paper"], pk.meta["reader"]
+    if reader == "S":
+        try:
+            project.ledger.record(Kind.SCOUT_RETURNED, paper, "scout", status=status, errors=result["errors"],
+                                  note=note)
+        except LedgerError as e:
+            raise ProjectError(str(e)) from None
+        pk.meta.update(finished=status, note=note)
+        pk.save_meta()
+        return {"paper": paper, "reader": "S", "status": status, "errors": result["errors"], "warnings": 0}
     try:
         project.ledger.record(Kind.RETURNED, paper, f"reader {reader}", reader=reader, status=status, note=note)
         project.ledger.record(Kind.CHECKED, paper, "parallax", reader=reader, errors=result["errors"])

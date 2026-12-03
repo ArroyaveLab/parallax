@@ -40,7 +40,9 @@ INSTRUCTIONS = (
     "before the next paper is packed; amend_rule corrects or withdraws one; get_prompt before writing a rule; "
     "scoreboard shows disagreement per prompt version; report writes a page for the user. "
     "Never pass one reader's key, rows or findings to the "
-    "other reader."
+    "other reader. A scout (pack_scout) is a third reader that lists every property of a material printed with a "
+    "value, without the prompt's categories; filter_candidates links what the pair already has, and the user decides "
+    "every other candidate (candidates, decide_candidates). A candidate is never dropped on anyone else's word."
 )
 IMAGE = "_image_png_b64"
 PROJECT: Path | None = None   # a standalone extractor folder given at start (--project), the older way
@@ -328,6 +330,72 @@ def pack(paper: str) -> dict:
     return _call(run)
 
 
+def pack_scout(paper: str) -> dict:
+    """Build the sealed packet of the scout, a third reader that lists every property of a material printed with a
+    value, whatever the prompt asks for, and return its key. The scout gets its own prompt, never the project's, and
+    never the pair's rows. Start a parallax-scout agent with the key only. Packing again replaces the scout's packet
+    until the user has decided a candidate."""
+    def run():
+        p = _project()
+        return {"paper": paper, "prompt_version": p.prompt_version(), "key_S": p.pack(paper, "S")}
+    return _call(run)
+
+
+def filter_candidates(paper: str) -> dict:
+    """After the scout and both readers have finished: match each candidate against the pair's rows by page, quote
+    and number. A match is linked (covered), shown to the user and never hidden; every other candidate waits for the
+    user's decision. The paper cannot be concluded while one is undecided."""
+    return _call(lambda: _project().filter_candidates(paper))
+
+
+def candidates(paper: str, include_covered: bool = False) -> dict:
+    """The scout's candidates of a paper grouped by property, each with its material, value, page, quote and decision.
+    Give the user the groups to decide; covered ones (matched to a pair row) are listed only with include_covered."""
+    def run():
+        p = _project()
+        groups = p.candidate_groups(paper, include_covered)
+        pp = p.ledger.paper(paper)
+        return {"paper": paper, "stage": pp.stage.value, "next": pp.next_action(), "groups": groups,
+                "covered": sum(c.covered for c in pp.candidates.values()),
+                "open": sum(c.open for c in pp.candidates.values())}
+    return _call(run)
+
+
+def show_candidates(ids: list[str]) -> dict:
+    """The scout's rows behind some candidates, with the page crop where the quote sits (at most 8 images)."""
+    def run():
+        import base64
+        p = _project()
+        out, images = [], []
+        for cid in ids:
+            paper = cid.rsplit("-", 1)[0]
+            row = next((r for r in p.scout_rows(paper) if f"{paper}-S{r.get('row')}" == cid), None)
+            if row is None:
+                raise pj.ProjectError(f"{paper} has no scout candidate {cid}")
+            entry = dict(row)
+            if len(images) < 8:
+                crop = p.page_crop(paper, int(pj.checker.page_of(row["location"]) or 0), str(row["value_printed"]),
+                                   row["quote"])
+                if crop:
+                    images.append(base64.b64encode(crop).decode())
+                    entry["crop_image"] = len(images)
+            out.append(entry)
+        res: dict = {"candidates": out}
+        if images:
+            res[IMAGE] = images
+        return res
+    return _call(run)
+
+
+def decide_candidates(candidates: list[str], decision: Literal["relevant", "not_relevant", "unsure", "not_covered"],
+                      user_words: str, by: str, reason: str = "") -> dict:
+    """Record the USER's decision on scout candidates; no one else decides. relevant means they want it (a rule or a
+    reason for none must follow); not_relevant needs a reason; unsure keeps it open; not_covered says a candidate the
+    filter linked to a pair row is not that row's value. user_words is what the user said, copied into the ledger. All
+    are checked first; if any would be refused, none is recorded."""
+    return _call(lambda: _project().decide_candidates(candidates, decision, user_words, by, reason))
+
+
 def reopen_reading(paper: str, reader: Literal["A", "B"], reason: str, by: str) -> dict:
     """Before the comparison, let one reader go on with its own reading: fix rows the check names, read what a
     partial reading left, or resume a reading whose agent stopped before finishing (its session ended). Returns a
@@ -498,6 +566,16 @@ def rule_outcome(item: str, by: str, added: str | None = None, declined: str | N
         if (added is None) == (declined is None):
             raise pj.ProjectError("give exactly one of added or declined")
         p = _project()
+        pid = item.rsplit("-", 1)[0]
+        cands = p.ledger.paper(pid).candidates or {}
+        if item in cands:   # a relevant scout candidate
+            if added is not None:
+                p.ledger.record(Kind.CANDIDATE_RULE_ADDED, pid, by, candidate=item, rule=added)
+            else:
+                p.ledger.record(Kind.CANDIDATE_RULE_DECLINED, pid, by, candidate=item, reason=declined)
+            p.write_candidates(pid)
+            pp = p.ledger.paper(pid)
+            return {"candidate": item, "stage": pp.stage.value, "next": pp.next_action()}
         if added is not None:
             p.ledger.record(Kind.RULE_ADDED, item.rsplit("-", 1)[0], by, item=item, rule=added)
         else:
@@ -507,16 +585,18 @@ def rule_outcome(item: str, by: str, added: str | None = None, declined: str | N
     return _call(run)
 
 
-def add_rule(title: str, text: str, by: str, items: list[str] | None = None, basis: str = "") -> dict:
+def add_rule(title: str, text: str, by: str, items: list[str] | None = None, basis: str = "",
+             candidates: list[str] | None = None) -> dict:
     """The refining loop. Write a new numbered rule into the prompt for one or more disagreements settled as
     rule_unclear, so the next round's readers do not split on it. title is the bold lead-in, text the rule. The
     prompt version changes; the old prompt is kept in prompt/history/. New readings cannot be packed while a filed
     paper still has rule_unclear disagreements without a rule or a declined reason. For a rule the comparison has
     no item for (label differences such as value_type, topic, system, source; rows the checker refused), give basis
-    instead of items: the papers and rows it comes from."""
+    instead of items: the papers and rows it comes from. For a value the scout found and the user decided is relevant,
+    name its candidate ids in candidates: the pair then reads for it in the next round."""
     def run():
         p = _project()
-        out = p.add_rule(title, text, items or [], by, basis)
+        out = p.add_rule(title, text, items or [], by, basis, candidates)
         out["open_for_rules"] = [{"paper": pp.id, "items": [i.id for i in pp.items.values() if not i.learned]}
                                  for pp in p.ledger.papers.values() if any(not i.learned for i in pp.items.values())]
         return out
@@ -582,7 +662,8 @@ READER_TOOLS = [reader_brief, reader_page_text, reader_page_image, reader_write_
                 reader_read_rows,
                 reader_write_misprints, reader_check, reader_finish]
 PROJECT_TOOLS = [setup_location, list_projects, new_project, new_extractor, use_extractor, add_papers]
-REVIEWER_TOOLS = [status, add_paper, pack, reopen_reading, compare, label_diff, items, show_item,
+REVIEWER_TOOLS = [status, add_paper, pack, pack_scout, filter_candidates, candidates, show_candidates,
+                  decide_candidates, reopen_reading, compare, label_diff, items, show_item,
                   show_items, settle, settle_many, reopen, add_rule, amend_rule, rule_outcome,
                   get_prompt, scoreboard, report, file_paper, drop]
 TOOLS = READER_TOOLS + PROJECT_TOOLS + REVIEWER_TOOLS

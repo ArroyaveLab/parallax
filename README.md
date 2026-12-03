@@ -174,6 +174,24 @@ readers are there to catch, and needs no rule.
 - `scoreboard` gives, per prompt version, the share of compared lines the readers disagreed on and the share that
   were rule_unclear. The loop works when that share falls from one round to the next.
 
+## The scout (a third reader for values nobody asked for)
+
+The pair extracts what the prompt asks for. The scout reads the same paper with its own prompt
+(`profiles/scout/PROMPT.md`, or `prompt/SCOUT.md` in the project) and lists every property of a material printed with a
+value, whatever the property. It never sees the project prompt or the pair's rows.
+
+- `pack_scout` returns one key for a `parallax-scout` agent (tools: the reader tools). Candidate rows are checked
+  against the PDF like pair rows (quote in the text, digits in the quote, page exists).
+- `filter_candidates` links each candidate to the pair row that prints the same value on the same page with a matching
+  quote (`covered_by`, shown by `candidates include_covered`). Every other candidate is open. Nothing is dropped.
+- The user decides every open candidate (`candidates` groups them by property; `decide_candidates` takes
+  relevant, not_relevant with a reason, unsure, or not_covered for a wrong link, always with the user's own words, which
+  the ledger keeps). A paper is not concluded, and no new reading is packed, while a candidate is open.
+- A relevant candidate needs a rule for the pair (`add_rule` with `candidates`) or a declined reason (`rule_outcome`),
+  so the next round reads for it. `scoreboard` adds, per prompt version, the candidates found, covered, relevant,
+  not relevant and undecided, and the share of compared lines that were relevant finds.
+- `scout/<paper>.jsonl` in the extractor folder holds every candidate with its link, decision, the user's words and rule.
+
 The same from the command line: `python -m parallax add-rule O074-012 O074-015 --title "..." --text "..." --by Opus`
 and `python -m parallax scoreboard`.
 
@@ -200,9 +218,9 @@ To connect the server to Claude Code, register it as an MCP server named `parall
 
 ## Status
 
-Version 0.1.0 (2026-12). Used for ten rounds of the ORCHID originals extraction: 35 papers read by two independent
-readers through parallax-mcp, every disagreement settled on the page image, the prompt refined from 112 to 182 rules
-along the way. 98 tests, with planted faults for the checker, the fingerprint check, the packing block, the comparison
+Version 0.2.0 (2026-12) adds the scout. Version 0.1.0 was used for ten rounds of the ORCHID originals extraction: 35
+papers read by two independent readers through parallax-mcp, every disagreement settled on the page image, the prompt
+refined from 112 to 182 rules along the way. The scout has not yet been run on a real paper. 107 tests, with planted faults for the checker, the fingerprint check, the packing block, the comparison
 lock on reopening and the renumbering of fixed rows.
 
 Next:
@@ -220,4 +238,4 @@ citation (GitHub's "Cite this repository" button):
 > Bustamante, M. E., & Arroyave, R. (2026). parallax: two independent readers and a reviewer for extracting printed
 > values from papers (Version 0.1.0) [Software]. Zenodo. https://doi.org/10.5281/zenodo.24793870
 
-The DOI 10.5281/zenodo.24793869 names all versions together and always resolves to the newest.
+The DOI above is that of Version 0.1.0; Version 0.2.0 gets its own DOI when its Zenodo record is published. The DOI 10.5281/zenodo.24793869 names all versions together and always resolves to the newest.

@@ -11,7 +11,7 @@ authors:
     given-names: "Raymundo"
     orcid: "https://orcid.org/0000-0001-7548-8686"
     affiliation: "Texas A&M University"
-doi: "10.5281/zenodo.24793870"
+doi: "10.5281/zenodo.24793869"
 identifiers:
   - type: doi
     value: "10.5281/zenodo.24793870"
@@ -34,5 +34,5 @@ keywords:
   - Model Context Protocol
 license: MIT
 repository-code: "https://github.com/ArroyaveLab/parallax"
-version: "0.1.0"
+version: "0.2.0"
 date-released: "2026-12-03"

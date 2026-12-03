@@ -30,6 +30,12 @@ class Kind(str, Enum):
     RULE_DECLINED = "rule_declined"
     FILED = "filed"
     DROPPED = "dropped"
+    SCOUT_PACKED = "scout_packed"
+    SCOUT_RETURNED = "scout_returned"
+    CANDIDATES_FILTERED = "candidates_filtered"
+    CANDIDATE_DECIDED = "candidate_decided"
+    CANDIDATE_RULE_ADDED = "candidate_rule_added"
+    CANDIDATE_RULE_DECLINED = "candidate_rule_declined"
 
 
 class Reader(str, Enum):
@@ -52,6 +58,14 @@ class Verdict(str, Enum):
     NEITHER = "neither"  # the page image says something else
 
 
+class Decision(str, Enum):
+    """What the user decides about a scout candidate. Only the user sets one; nothing drops a candidate by itself."""
+    RELEVANT = "relevant"
+    NOT_RELEVANT = "not_relevant"
+    UNSURE = "unsure"            # stays open
+    NOT_COVERED = "not_covered"  # a candidate the filter matched to a pair row is not really that row's value
+
+
 class Stage(str, Enum):
     LISTED = "listed"
     PACKED = "packed"
@@ -59,8 +73,10 @@ class Stage(str, Enum):
     CHECKING = "checking"
     READY_TO_COMPARE = "ready_to_compare"
     SETTLING = "settling"
+    SCOUTING = "scouting"
     READY_TO_FILE = "ready_to_file"
     LEARNING = "learning"
+    DECIDING = "deciding"
     CONCLUDED = "concluded"
     DROPPED = "dropped"
 
@@ -94,6 +110,37 @@ class Item:
 
 
 @dataclass
+class Candidate:
+    """A property and value of a material the scout found. covered_by lists the pair rows it matched ("A:12"); a
+    covered candidate is linked, never dropped. A candidate with no pair row waits for the user's decision."""
+    id: str
+    page: str
+    material: str
+    prop: str
+    value: str
+    covered_by: list[str] = field(default_factory=list)
+    decision: Decision | None = None
+    reason: str = ""
+    user_words: str = ""
+    rule: str | None = None          # rule number added for a relevant candidate, or the reason none was added
+    rule_declined: bool = False
+    previous: list[str] = field(default_factory=list)
+
+    @property
+    def covered(self) -> bool:
+        return bool(self.covered_by)
+
+    @property
+    def open(self) -> bool:
+        """Waits for the user: not covered, and no decision or "unsure"."""
+        return not self.covered and self.decision in (None, Decision.UNSURE)
+
+    @property
+    def learned(self) -> bool:
+        return self.decision is not Decision.RELEVANT or self.rule is not None
+
+
+@dataclass
 class Paper:
     id: str
     title: str = ""
@@ -105,6 +152,15 @@ class Paper:
     filed: str | None = None
     stale_output: str | None = None   # the filed rows file a later change made out of date
     dropped: str | None = None
+    scout_packed: str | None = None     # prompt version of the scout's packet; None when no scout was packed
+    scout_returned: str | None = None   # done | partial
+    scout_errors: int | None = None
+    candidates: dict[str, Candidate] | None = None   # None until the filter has run
+
+    @property
+    def scout_pending(self) -> bool:
+        """A scout was packed and its candidates are not yet filtered against the pair's rows."""
+        return self.scout_packed is not None and self.candidates is None
 
     @property
     def stage(self) -> Stage:
@@ -112,9 +168,14 @@ class Paper:
             return Stage.DROPPED
         both = set(Reader)
         if self.filed is not None:
-            return Stage.CONCLUDED if all(i.learned for i in self.items.values()) else Stage.LEARNING
+            if not all(i.learned for i in self.items.values()):
+                return Stage.LEARNING
+            cands = (self.candidates or {}).values()
+            return Stage.CONCLUDED if all(not c.open and c.learned for c in cands) else Stage.DECIDING
         if self.compared is not None:
-            return Stage.READY_TO_FILE if all(i.settled for i in self.items.values()) else Stage.SETTLING
+            if not all(i.settled for i in self.items.values()):
+                return Stage.SETTLING
+            return Stage.SCOUTING if self.scout_pending else Stage.READY_TO_FILE
         if set(self.checked) == both and all(n == 0 for n in self.checked.values()):
             return Stage.READY_TO_COMPARE
         if set(self.returned) == both:
@@ -144,11 +205,25 @@ class Paper:
         if s is Stage.SETTLING:
             n = sum(not i.settled for i in self.items.values())
             return f"settle {n} disagreements on the page image"
+        if s is Stage.SCOUTING:
+            if self.scout_returned is None:
+                return "waiting for the scout"
+            return "filter the scout's candidates against the pair's rows"
         if s is Stage.READY_TO_FILE:
             return "file the settled rows"
         if s is Stage.LEARNING:
             n = sum(not i.learned for i in self.items.values())
             return f"add a prompt rule, or say why not, for {n} unclear-rule disagreements"
+        if s is Stage.DECIDING:
+            cands = (self.candidates or {}).values()
+            n = sum(c.open for c in cands)
+            m = sum(not c.open and not c.learned for c in cands)
+            parts = []
+            if n:
+                parts.append(f"the user decides {n} scout candidates")
+            if m:
+                parts.append(f"add a rule, or say why not, for {m} relevant ones")
+            return ", ".join(parts)
         return ""
 
 
@@ -204,7 +279,9 @@ class Ledger:
         p = self.paper(pid)
         if p.dropped is not None:
             raise LedgerError(f"paper {pid} was dropped ({p.dropped})")
-        if p.filed is not None and kind not in (Kind.RULE_ADDED, Kind.RULE_DECLINED, Kind.REOPENED, Kind.SETTLED):
+        after_filing = (Kind.RULE_ADDED, Kind.RULE_DECLINED, Kind.REOPENED, Kind.SETTLED, Kind.CANDIDATE_DECIDED,
+                        Kind.CANDIDATE_RULE_ADDED, Kind.CANDIDATE_RULE_DECLINED)
+        if p.filed is not None and kind not in after_filing:
             raise LedgerError(f"paper {pid} is filed; only rule events and changing a settled item may follow")
         if kind is Kind.PACKED:
             r = Reader(e["reader"])
@@ -272,6 +349,53 @@ class Ledger:
                 raise LedgerError(f"{it.id} already has a rule outcome")
             it.rule = _need(e, "rule" if kind is Kind.RULE_ADDED else "reason")
             it.rule_declined = kind is Kind.RULE_DECLINED
+        elif kind is Kind.SCOUT_PACKED:
+            if p.candidates is not None and any(c.decision for c in p.candidates.values()):
+                raise LedgerError(f"{pid} has decided scout candidates; the scout can no longer be replaced")
+            p.scout_packed = _need(e, "prompt_version")
+            p.scout_returned = p.scout_errors = p.candidates = None
+        elif kind is Kind.SCOUT_RETURNED:
+            if p.scout_packed is None:
+                raise LedgerError(f"the scout of {pid} returned without being packed")
+            if e.get("status") not in ("done", "partial"):
+                raise LedgerError("returned status must be done or partial")
+            p.scout_returned, p.scout_errors = e["status"], int(e.get("errors", 0))
+        elif kind is Kind.CANDIDATES_FILTERED:
+            if p.scout_returned is None or p.scout_errors:
+                raise LedgerError(f"the scout of {pid} must return with 0 errors before its candidates are filtered")
+            if set(p.returned) != set(Reader):
+                raise LedgerError(f"{pid} needs both readers' rows before the scout's candidates are filtered")
+            if p.candidates is not None and any(c.decision for c in p.candidates.values()):
+                raise LedgerError(f"{pid} has decided scout candidates; reopen them before filtering again")
+            p.candidates = {c["id"]: Candidate(c["id"], str(c.get("page", "")), c.get("material", ""),
+                                               c.get("property", ""), c.get("value", ""),
+                                               list(c.get("covered_by", [])))
+                            for c in e.get("candidates", [])}
+        elif kind is Kind.CANDIDATE_DECIDED:
+            c = _candidate(p, e)
+            d = Decision(_need(e, "decision"))
+            _need(e, "user_words")   # what the user said, kept as the record of who decided
+            if d is Decision.NOT_RELEVANT:
+                _need(e, "reason")
+            if d is Decision.NOT_COVERED and not c.covered:
+                raise LedgerError(f"{c.id} is not matched to a pair row; there is nothing to uncover")
+            if c.decision is not None:
+                c.previous.append(c.decision.value)
+            if d is not Decision.RELEVANT or c.decision is not Decision.RELEVANT:
+                c.rule, c.rule_declined = None, False
+            if d is Decision.NOT_COVERED:
+                c.covered_by, c.decision = [], None
+            else:
+                c.decision = d
+            c.reason, c.user_words = e.get("reason", ""), e["user_words"]
+        elif kind in (Kind.CANDIDATE_RULE_ADDED, Kind.CANDIDATE_RULE_DECLINED):
+            c = _candidate(p, e)
+            if c.decision is not Decision.RELEVANT:
+                raise LedgerError(f"{c.id} was not decided relevant")
+            if c.rule is not None:
+                raise LedgerError(f"{c.id} already has a rule outcome")
+            c.rule = _need(e, "rule" if kind is Kind.CANDIDATE_RULE_ADDED else "reason")
+            c.rule_declined = kind is Kind.CANDIDATE_RULE_DECLINED
         elif kind is Kind.FILED:
             if p.stage is not Stage.READY_TO_FILE:
                 raise LedgerError(f"{pid} filed at stage {p.stage.value}; {p.next_action()}")
@@ -300,3 +424,10 @@ def _item(p: Paper, e: dict) -> Item:
     if iid not in p.items:
         raise LedgerError(f"{p.id} has no disagreement {iid}")
     return p.items[iid]
+
+
+def _candidate(p: Paper, e: dict) -> Candidate:
+    cid = _need(e, "candidate")
+    if p.candidates is None or cid not in p.candidates:
+        raise LedgerError(f"{p.id} has no scout candidate {cid}")
+    return p.candidates[cid]
