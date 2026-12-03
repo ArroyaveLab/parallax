@@ -7,6 +7,11 @@ disagree on the page image. parallax keeps the readers apart, compares their rea
 every disagreement in a ledger until it is concluded. The settled disagreements become new prompt rules, so the next
 paper's readers disagree less.
 
+A third reader, the scout, reads the same paper without the prompt's categories and lists every property of a material
+printed with a value, so values nobody asked for are not lost. Each of its candidates is linked to a pair row or left
+for a person to decide; nothing is dropped without that decision, and a relevant one becomes a prompt rule
+(see [The scout](#the-scout-a-third-reader-for-values-nobody-asked-for)).
+
 Named for the shift between two views of one object: the readings are the two views, and their difference is what
 gets measured.
 

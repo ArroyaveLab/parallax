@@ -24,7 +24,8 @@ abstract: >-
   readings, and has a reviewer settle each disagreement on the page image. Every paper and every disagreement is
   tracked in an append-only ledger until it is concluded, and disagreements caused by an unclear rule become new
   numbered rules in the readers' prompt. parallax-mcp serves the same workflow to an AI agent over the Model Context
-  Protocol, with sealed reader packets so the two readings stay independent.
+  Protocol, with sealed reader packets so the two readings stay independent. A third reader, the scout, lists every
+  property of a material printed with a value without the prompt's categories; a person decides each candidate.
 keywords:
   - data extraction
   - scientific literature
