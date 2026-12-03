@@ -7,6 +7,18 @@ authors:
     given-names: "Michael E."
     orcid: "https://orcid.org/0009-0009-9001-8151"
     affiliation: "Department of Materials Science and Engineering, Texas A&M University, College Station, 77843, TX, USA"
+  - family-names: "Arroyave"
+    given-names: "Raymundo"
+    orcid: "https://orcid.org/0000-0001-7548-8686"
+    affiliation: "Texas A&M University"
+doi: "10.5281/zenodo.24793870"
+identifiers:
+  - type: doi
+    value: "10.5281/zenodo.24793870"
+    description: "Version 0.1.0 on Zenodo"
+  - type: doi
+    value: "10.5281/zenodo.24793869"
+    description: "All versions on Zenodo, resolves to the newest"
 abstract: >-
   parallax extracts every printed value from a scientific paper with two independent readers, compares the two
   readings, and has a reviewer settle each disagreement on the page image. Every paper and every disagreement is

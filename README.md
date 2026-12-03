@@ -1,5 +1,7 @@
 # parallax
 
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24793870.svg)](https://doi.org/10.5281/zenodo.24793870)
+
 Two independent readers extract every printed value from a paper, and a reviewer settles each place where they
 disagree on the page image. parallax keeps the readers apart, compares their readings, and follows every paper and
 every disagreement in a ledger until it is concluded. The settled disagreements become new prompt rules, so the next
@@ -212,5 +214,10 @@ Next:
 ## Citation and license
 
 Code is under the MIT license (`LICENSE`). The bundled prompt, the example rows and the outputs of the walkthrough
-notebook are data, released under CC BY 4.0. To cite parallax, use `CITATION.cff` (GitHub's "Cite this repository"
-button) or the Zenodo record of the version you ran.
+notebook are data, released under CC BY 4.0. Version 0.1.0 is archived on Zenodo, and `CITATION.cff` gives the same
+citation (GitHub's "Cite this repository" button):
+
+> Bustamante, M. E., & Arroyave, R. (2026). parallax: two independent readers and a reviewer for extracting printed
+> values from papers (Version 0.1.0) [Software]. Zenodo. https://doi.org/10.5281/zenodo.24793870
+
+The DOI 10.5281/zenodo.24793869 names all versions together and always resolves to the newest.
