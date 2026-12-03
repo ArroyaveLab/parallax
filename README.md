@@ -13,6 +13,42 @@ CALPHAD database project at Texas A&M University (2026), where the rules were wr
 Most of them hold for any printed number (copy exactly, read from the page image, keep a value with its uncertainty, a
 range is one row), and the prompt will be split into a general reading core and a short domain profile.
 
+## How it works
+
+1. **Two readers, kept apart.** Each reader (an AI agent) gets a sealed packet with one paper and the prompt, and
+   nothing else. It views every page as an image and writes one row per printed number.
+2. **A checker tests each reading against the PDF.** It is a program, not a judgement: the quote must be on the page,
+   the number in the quote, the digits as the page prints them, and an uncertainty printed beside a value must be in
+   its row. A reading is handed in only with 0 errors.
+3. **The readings are compared.** Rows are paired by page and printed number; every value one reader has and the
+   other lacks, or reads differently, becomes a disagreement.
+4. **A reviewer settles every disagreement on the page image.** The ledger records the verdict (reader A, B, both or
+   neither), the cause (reader slip, unclear rule, text layer, misprint in the paper, pairing artifact) and who decided.
+   A paper is filed only when nothing is left open.
+5. **Unclear rules become new rules.** Where both readers followed the prompt and the prompt allowed both readings, the
+   reviewer writes a numbered rule, and the next paper cannot be packed until that is done.
+
+**What the rules extract.** The bundled prompt (rules 1 to 182) is written for measured thermodynamic data in papers on
+oxide chemistry: enthalpies of formation, heat capacities, entropies, solution enthalpies, transition temperatures. The
+readers write every printed number, each measured result with its uncertainty and what the paper says that uncertainty
+is, the conditions that go with it (temperature, pressure, solvent, sample composition), method details, and values
+taken from other work (marked cited, with that work named). Each row keeps the value as printed, its kind (measured,
+calculated, cited, method detail), the chemical system and phases, the place (page, table, figure) and a verbatim
+quote. Most rules are about reading exactly rather than about chemistry, so a new profile can aim the same machinery
+at other values.
+
+**Who did what so far.** The reviewer role is built for a person. In the ORCHID rounds an AI reviewer (Claude Opus)
+settled each disagreement on the page image under the researcher's oversight, and the ledger records who decided each
+one. The readers were Claude Sonnet agents, and the prompt was refined for them.
+
+**Models.** parallax-mcp speaks the Model Context Protocol, so any MCP-capable agent can drive it, and the command line
+hands readers plain folders that any model or person can fill. A reader must read page images and work through a long
+prompt until the checker reports 0 errors. The independence of the readings rests on the client too: the agent file
+`.claude/agents/parallax-reader.md` gives a Claude Code reader the reader tools and nothing else, and another client
+needs the same restriction so that a reader cannot open the other reading. Two readers from different models should
+share fewer blind spots than two from one. Tested so far with Claude models only; the prompt and the checker can be
+refined for other values and other models.
+
 ## Projects and extractor folders
 
 ```
