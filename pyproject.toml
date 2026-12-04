@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "parallax"
-version = "0.3.0"
+version = "0.4.0"
 description = "Two independent readers and a reviewer for extracting measured values from papers, plus a scout that finds values nobody asked for, tracked to conclusion."
 readme = "README.md"
 requires-python = ">=3.10"

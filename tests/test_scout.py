@@ -179,3 +179,62 @@ def test_ledger_refuses_candidates_out_of_order(tmp_path):
     with pytest.raises(LedgerError, match="0 errors"):
         lg.record(Kind.CANDIDATES_FILTERED, "P1", "parallax", candidates=[])
     assert Decision("relevant") is Decision.RELEVANT
+
+
+def test_a_candidate_links_to_a_short_reader_quote_in_its_text_layer_line():
+    """The first real paper: the scout quotes whole text-layer lines, a reader quotes the cell. None linked
+    before (the ± read into the number, value_printed and value read as one number, short quotes never matched)."""
+    from parallax import scout as sc
+
+    def cand(n, vp, quote, page="p.3, Table 1"):
+        return {"row": n, "value_printed": vp, "location": page, "quote": quote}
+
+    def pair(n, vp, value, quote, page="p.3, Table 1, row 28.4, column TN"):
+        return {"row": n, "value_printed": vp, "value": value, "location": page, "quote": quote}
+
+    cands = [cand(1, "415 ± 5", "28.4\n0.0\n415 � 5\n3.22 � 0.29"),
+             cand(2, "close to 8", "formations close to 8% [1], thus enabling the development of", "p.1, Intro"),
+             cand(3, "2.51", "yields. DSmg; fcc\nm\n�48:9Mn� � 2:51 J=K:mol.", "p.3, Sec. 3.1"),
+             cand(4, "359 ± 5", "27.3\n9.0\n359 � 5\n1.88 � 0.29")]
+    rows_a = [pair(40, "415", "415", "415 ± 5"),
+              pair(1, "close to 8", "8", "close to 8% [1]", "p.1, Introduction"),
+              pair(16, "2.51", "2.51", "2:51 J=K:mol", "p.3, Sec. 3.1"),
+              pair(41, "415", "415", "415 ± 5", "p.4, Table 2")]
+    found = {c["row"]: c["covered_by"] for c in sc.match(cands, rows_a, [])}
+    assert found == {1: ["A:40"], 2: ["A:1"], 3: ["A:16"], 4: []}
+
+
+def test_a_short_quote_must_hold_two_words_to_count_as_inside():
+    from parallax import scout as sc
+    assert sc.value_number("415 ± 5") == "415" and sc.value_number("−2.05") == "-2.05"
+    assert not sc.quotes_agree("5", "27.3 9.0 359 � 5 1.88")
+    assert not sc.quotes_agree("15 5", "415 5")      # word for word, not a substring of a number
+
+
+def test_a_one_cell_quote_is_found_in_the_scout_table_line():
+    from parallax import scout as sc
+    line = "Fe 1.7763 278.672 0.0107 25.826 0.0214 20.067"   # text layer prints each minus as 2
+    assert sc.quotes_agree("25.826", line, "-5.826")
+    assert sc.quotes_agree("1.7763", line, "1.7763")
+    assert not sc.quotes_agree("25.826", line, "5.826")      # a 2 before a positive number is a digit
+    assert not sc.quotes_agree("415", "27.3 415 5", "15")
+    assert not sc.quotes_agree("0.0107", line, "1.7763")     # the cell must hold the number
+
+
+def test_a_value_printed_as_a_word_is_a_candidate(project):
+    ks, _ = call("pack_scout", paper="T001")
+    k = ks["key_S"]
+    call("reader_write_rows", key=k, rows=[srow(1, "LuPO4", "heat capacity", "zero", "J/(mol K)", SECOND)])
+    lines = " ".join(call("reader_check", key=k)[0]["error_lines"])
+    assert "holds no number" not in lines and "word zero of value_printed is not in the quote" in lines
+
+
+def test_quotes_broken_at_different_lines_agree_around_the_number():
+    """The scout's line ends where the reader's quote begins; three words in a row around the value agree."""
+    from parallax import scout as sc
+    assert sc.quotes_agree("about 63 nm. The inset shows the particle-size histogram with",
+                           "average particle size is\nabout 63 nm", "63")
+    assert sc.quotes_agree("patterns recorded at 723 K (tetragonal structure) and 873 K",
+                           "and 873 K\n(hexagonal structure)", "873")
+    # Three shared words that do not hold the value are not enough.
+    assert not sc.quotes_agree("the sample at 873 K was cooled", "the sample at 723 K", "873")

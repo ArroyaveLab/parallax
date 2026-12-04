@@ -20,8 +20,13 @@ your key opens one packet: this paper, its prompt and your own rows.
 4. Run `reader_check`. Fix every ERROR with `reader_fix_rows`, by the line number the check gives: replace the
    row whole, or delete it (a duplicate, a heading that is not a value). Never resend the whole file. Check again
    until 0 errors, and look at every WARN.
-5. Call `reader_finish` with status done, or partial with a note naming the pages not viewed or the tables not
-   finished. The note also gives the reason for each WARN left.
+5. Call `reader_finish` with status done. The note gives the reason for each WARN left.
 
-A wrong row is worse than a missing row. Do not convert, round, average or correct; copy what the page prints. Report
+There is no volume limit. A value is a value: every printed number gets its row, in every table however long (every
+drop, every run, every column). The size of a table or the effort left is never a reason to stop or to finish as
+partial; write a long table in batches of about 50 rows and go on to its last line, then to the next page. Partial is
+only for a reading the system cuts off, and the comparison refuses it. Before finishing, count the data cells of each
+table on the image against your rows for it; they must match.
+
+Every row is exact. Do not convert, round, average or correct; copy what the page prints. Report
 at the end only: rows written, errors left, pages not viewed, and what you could not read.

@@ -53,6 +53,12 @@ commands, use the tool instead:
 - fixing the rows it names: `reader_fix_rows`, by line number (replace or delete); never resend the whole file
 - the end of the work: `reader_finish`, with status done or partial
 There is no other reader's work, no settled file and no earlier reading for you to see. `organize.py` is not used.
+
+There is no volume limit. A value is a value: every printed number gets its row, also in a table of hundreds of lines
+(every drop of a drop-calorimetry table, every run, every column). The size of a table, the number of pages left or
+the effort it takes is never a reason to stop or to finish as partial. Write a long table in batches of about 50 rows
+per `reader_write_rows` call and go on until its last line. `partial` is only for a reading the system cuts off; a
+partial reading is reopened and you go on until it is done. The comparison refuses a partial reading.
 """
 EXTRACTOR_README = """\
 # {name}
@@ -77,8 +83,19 @@ def _where_rows_stop(pk: Packet) -> str:
         if pk.output.exists() else []
     if not rows:
         return "your reading stopped before it wrote any row; start from the beginning"
+    # A reader may write the prose of every page first and come back for the long tables, so the last row says
+    # nothing about which pages are done; the note names every page that has rows.
+    per_page: dict[int, int] = {}
+    for r in rows:
+        m = re.match(r"\s*p\.?\s*(\d+)", str(r.get("location", "")))
+        if m:
+            per_page[int(m.group(1))] = per_page.get(int(m.group(1)), 0) + 1
+    pages = ", ".join(f"p.{p} ({n})" for p, n in sorted(per_page.items()))
     return (f"your reading stopped before you finished it: {len(rows)} rows written, the last at "
-            f"{rows[-1].get('location', '?')}; read your rows, then go on from where they stop")
+            f"{rows[-1].get('location', '?')}. Rows by page: {pages}. Read your rows first: a page listed here "
+            f"already has rows, so write only what is missing on it and never a row your file already holds; then "
+            f"go on to the pages with no rows")
+
 
 class ProjectError(ValueError):
     pass
@@ -625,6 +642,12 @@ class Extraction:
     # ------------------------------------------------------------ comparison and review
     def compare(self, paper: str) -> dict:
         a, b = self.packet(paper, "A"), self.packet(paper, "B")
+        # A partial reading leaves values unread; comparing it would make the other reader's rows look unmatched.
+        # There is no volume limit, so a partial reading is reopened until it is done.
+        partial = [pk.meta["reader"] for pk in (a, b) if pk.meta.get("finished") == "partial"]
+        if partial:
+            raise ProjectError(f"reader {', '.join(partial)} of {paper} finished partial; reopen_reading and let it "
+                               "read to the end before the comparison")
         self.ledger.allowed(Kind.COMPARED, paper, "parallax", counts={"pending": 1})
         counts, items = cmp.compare_paper(paper, a.output, b.output, self.root / "readings")
         self.ledger.record(Kind.COMPARED, paper, "parallax", counts=counts, items=items)

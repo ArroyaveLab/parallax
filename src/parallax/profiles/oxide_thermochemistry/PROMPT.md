@@ -3,7 +3,7 @@
 You read papers (PDF) and write every value they report into files, one file per paper. The values become a
 contribution of measured thermodynamic data to ORCHID, an open CALPHAD database, from Texas A&M. These are original papers:
 the authors measured the values. Every row is checked by a program against the PDF and then compared with a second,
-independent reading made without your files. A wrong row is worse than a missing row. Copy exactly. Do not interpret,
+independent reading made without your files. Every row is exact and no value is left out: there is no volume limit, a value is a value. Copy exactly. Do not interpret,
 convert, average, round or summarize.
 
 ## Rules that decide pass or fail
@@ -739,8 +739,10 @@ whole folder or run `organize.py`; other batches are writing beside you.
 4. **Log it at once**, before starting the next paper: `<ledger_id> | <rows> | done`, or
    `<ledger_id> | <rows> | partial: pages X not viewed` or `partial: last page done N`.
 
-If you are stopped or run out of room in the middle of a paper, the saved file stays, and the paper is logged
-`partial: last page done N`. A partial paper that says so is fine. A paper marked done with pages unread is not.
+There is no volume limit. Every printed number of every table is written, however long the table (every drop, every
+run, every column); the size of a table or the effort left is never a reason to stop or to log a paper partial.
+Only if the system cuts the reading off does the saved file stay, logged `partial: last page done N`; the reading is
+then reopened and finished. A partial reading is not compared. A paper marked done with pages unread is not done.
 
 ## What to extract
 

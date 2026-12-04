@@ -162,3 +162,15 @@ def test_figure_coverage(location, warn):
     paper = {"raw": "Text. Fig. 2. Heat capacity of the sample. More text.", "pages": ["Text. Fig. 2. Heat capacity."]}
     got = coverage([{"location": location, "quantity": ""}], paper, "x")
     assert any("no row points at figure 2" in w for w in got) == warn, (location, got)
+
+
+def test_a_page_with_a_skipped_table_is_named():
+    """A page with a caption row but none of its 40 drop lines (a drop table) is named; a full one is not."""
+    from parallax.rows import coverage
+    drops = " ".join(f"{i}.{i % 7}3 {i + 100}.5" for i in range(1, 21))
+    paper = {"raw": "Table VI. Drops at 1073 K. " + drops, "pages": ["Table VI. Drops at 1073 K. " + drops]}
+    caption = [{"location": "p.1, Table VI", "quantity": "", "quote": "Table VI. Drops at 1073 K."}]
+    assert any("most printed decimal numbers have no row" in w for w in coverage(caption, paper, "x"))
+    full = caption + [{"location": "p.1, Table VI", "quantity": "", "quote": f"{i}.{i % 7}3 {i + 100}.5"}
+                      for i in range(1, 21)]
+    assert not any("most printed decimal numbers" in w for w in coverage(full, paper, "x"))

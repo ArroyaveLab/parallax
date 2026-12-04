@@ -283,7 +283,7 @@ def test_a_longer_value_printed_pairs_by_quote_and_the_review_tools_work_on_it(p
     call("reader_write_rows", key=keys["key_A"], rows=[row(1)])
     call("reader_write_rows", key=keys["key_B"], rows=[odd])
     for k in (keys["key_A"], keys["key_B"]):
-        call("reader_finish", key=k, status="partial", note="test reading")
+        call("reader_finish", key=k, status="done")
 
     diff, _ = call("label_diff", paper="T001")
     assert diff["paired"] == 1 and diff["only_A"] == [] and diff["fields"]["value_printed"]["differ"] == 1

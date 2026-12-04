@@ -194,6 +194,10 @@ class Paper:
             return "pack the reader folders"
         if s is Stage.PACKED:
             return f"pack reader {missing(self.packed)}"
+        partial = [r.value for r in Reader if self.returned.get(r) == "partial"]
+        if partial and s in (Stage.READING, Stage.CHECKING, Stage.READY_TO_COMPARE):
+            wait = f"; waiting for reader {missing(self.returned)}" if s is Stage.READING else ""
+            return f"reopen reader {', '.join(partial)} (partial reading; no volume limit, it reads to the end){wait}"
         if s is Stage.READING:
             return f"waiting for reader {missing(self.returned)}"
         if s is Stage.CHECKING:

@@ -28,10 +28,13 @@ looking for are not lost. A reviewer and the user decide later which ones matter
 - View every page as an image before writing its rows, and copy each value from the image. The text layer loses minus
   signs, plus-minus signs, subscripts and degree signs.
 - Copy `quote` exactly from the page text (one sentence or table line, at least 20 characters) so a reviewer can find
-  it. The digits of `value_printed` must be in the quote.
+  it. The digits of `value_printed` must be in the quote. A value printed as a word ("zero magnetic moment", "two
+  runs") is a row too, with the word in `value_printed`; the word must be in the quote.
 - Never convert, round, average or correct. Copy what the page prints.
 - Do not read numbers off a plot. A number a figure caption or the text states in words counts.
 - Do not try to cover what a category list would cover. List everything you see.
+- There is no volume limit. Every value of every table is its own row, however long the table (every drop, every run,
+  every fit parameter); a table is never summarized or skipped for its size.
 
 ## One row
 

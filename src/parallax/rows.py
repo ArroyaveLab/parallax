@@ -401,7 +401,26 @@ def coverage(rows, paper, base):
     bare = [i for i, p in enumerate(paper["pages"], 1) if i not in seen and len(numbers(p)) >= 40]
     if bare:
         out.append("pages with many numbers and no row: " + " ".join(map(str, bare)))
+    # A page that has some rows can still hide a skipped table (a drop-calorimetry paper: captions written, every drop line left out).
+    # Decimal numbers leave out years, page and reference numbers; most of them are values.
+    written = {}
+    for r in rows:
+        written.setdefault(page_of(r.get("location")), set()).update(
+            DECIMAL.findall(f"{r.get('quote', '')} {r.get('value_printed', '')} {r.get('value', '')}"))
+    thin = []
+    for i, p in enumerate(paper["pages"], 1):
+        printed = set(DECIMAL.findall(p))
+        if i in seen and len(printed) >= 30:
+            missed = printed - written.get(i, set())
+            if len(missed) > len(printed) / 2:
+                thin.append(f"{i} ({len(missed)} of {len(printed)})")
+    if thin:
+        out.append("pages where most printed decimal numbers have no row (no volume limit; write every value): "
+                   + ", ".join(thin))
     return [f"WARN  {base}: {o}" for o in out]
+
+
+DECIMAL = re.compile(r"(?<![\d.])\d+\.\d+(?![\d.])")
 
 
 # At the start of a cell only a one-digit exponent counts, since "10-4 Pa" is a power of ten and "10-50" a range (O126).

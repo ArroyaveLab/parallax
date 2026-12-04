@@ -142,7 +142,8 @@ Reader tools take a key and reach only that key's packet: `reader_brief` (the pa
 prompt as packed and its examples in parts of at most 24,000 characters, since a tool result over about 50 KB
 reaches an agent only as a file it cannot open), `reader_page_image`, `reader_page_text`, `reader_write_rows`, `reader_fix_rows` (replace or delete rows by the
 line number the check gives, all or nothing, rows renumbered after), `reader_read_rows`, `reader_write_misprints`,
-`reader_check`, `reader_finish` (done needs 0 errors; partial needs a note; after it the rows are locked). Only a
+`reader_check`, `reader_finish` (done needs 0 errors; partial needs a note and is only for a reading the system cut
+off; after it the rows are locked). Only a
 key's hash is stored, and packing again issues new keys. The agent `.claude/agents/parallax-reader.md` is given the
 reader tools and nothing else, so a reader cannot open files, the ledger or the other reading.
 
@@ -152,7 +153,10 @@ One paper, run from a Claude Code session with the server connected:
 2. Start two `parallax-reader` agents in parallel, each told only its key.
 3. A reader that finished partial, or with errors it could not fix, is reopened with `reopen_reading` (before
    `compare` only): a new key for that reader, its own rows and finishing note, the prompt it was packed with. The
-   reason stays in the ledger and is never shown to the reader, so the two readings stay independent.
+   reason stays in the ledger and is never shown to the reader, so the two readings stay independent. A reading cut
+   off before `reader_finish` resumes with a note of its rows by page, so a reader that wrote the text of every page
+   before the long tables does not write those pages again. There is no volume limit: `compare` refuses a partial
+   reading, and the checker names a page where most printed decimal numbers have no row (a skipped table).
 4. `compare`, then for each item `show_item` and `settle`; write the settled file; `file_paper`.
 5. For each disagreement settled as rule_unclear, `get_prompt`, then `add_rule` (or `rule_outcome` declined, with
    the reason). The next paper cannot be packed until this is done.
@@ -189,6 +193,9 @@ value, whatever the property. It never sees the project prompt or the pair's row
   against the PDF like pair rows (quote in the text, digits in the quote, page exists).
 - `filter_candidates` links each candidate to the pair row that prints the same value on the same page with a matching
   quote (`covered_by`, shown by `candidates include_covered`). Every other candidate is open. Nothing is dropped.
+  The scout quotes whole text-layer lines where a reader quotes a cell or a clause, so quotes are compared as words
+  and numbers: one inside the other, three words in a row around the value, or one table cell of the scout's line
+  (with a minus the text layer prints as "2"). The value is read before any plus-minus ("415 ± 5" is 415).
 - The user decides every open candidate (`candidates` groups them by property; `decide_candidates` takes
   relevant, not_relevant with a reason, unsure, or not_covered for a wrong link, always with the user's own words, which
   the ledger keeps). A paper is not concluded, and no new reading is packed, while a candidate is open.
@@ -201,8 +208,8 @@ The same from the command line: `python -m parallax add-rule O074-012 O074-015 -
 and `python -m parallax scoreboard`.
 
 To connect the server to Claude Code, register it as an MCP server named `parallax-mcp` (for example
-`claude mcp add parallax-mcp -- python -m parallax_mcp`) and copy `.claude/agents/parallax-reader.md` into
-`~/.claude/agents/` or the project's `.claude/agents/`, so the reader agent exists.
+`claude mcp add parallax-mcp -- python -m parallax_mcp`) and copy `.claude/agents/parallax-reader.md` and `parallax-scout.md` into
+`~/.claude/agents/` or the project's `.claude/agents/`, so the reader and scout agents exist.
 
 ## ORCHID thermodynamic states
 
@@ -225,8 +232,9 @@ composition, reference state and the evidence for it. Readers now write the same
 - The records are checked by ORCHID's own validator in the tests when a checkout of orchid-data is given in the
   `ORCHID_DATA` environment variable.
 
-The state rules come from ORCHID's schema and were not produced by the refining loop. They have not yet been run on a
-real paper; settled rows from before 0.3.0 carry no state and export nothing.
+The state rules come from ORCHID's schema and were not produced by the refining loop. They were first run in 0.4.0, on
+three papers (5 to 15 pages, up to about 2,100 settled rows each); settled rows from before 0.3.0 carry no state and
+export nothing.
 
 ## Contents
 
@@ -242,15 +250,18 @@ real paper; settled rows from before 0.3.0 carry no state and export nothing.
 | `src/parallax/report.py` | the one-page report |
 | `src/parallax/cli.py` | the commands above |
 | `src/parallax_mcp/server.py` | parallax-mcp |
-| `.claude/agents/parallax-reader.md` | the reader agent |
+| `.claude/agents/parallax-reader.md`, `parallax-scout.md` | the reader and scout agents |
 | `examples/walkthrough.ipynb` | one round and a refined second round on a generated paper, with its outputs; rebuilt and run by `scripts/build_walkthrough.py` (needs `pip install -e .[notebook]`) |
 | `tests/` | planted cases for the checker (on a generated PDF), the comparison, the ledger, the commands and the server |
 
 ## Status
 
-Version 0.3.0 (2026-12) adds the ORCHID thermodynamic state to every row and the export to ORCHID records. Version 0.2.0 added the scout. Version 0.1.0 was used for ten rounds of the ORCHID originals extraction: 35
+Version 0.4.0 (2026-12) comes from the first run of the scout and the state rules on real papers: the scout's
+candidates now link to the pair's rows (none did before), a value printed as a word is a candidate, a
+partial reading is refused by `compare` and reopened until it is done, a resumed reading is told which pages already
+have rows, and the checker names a page whose table was skipped. Version 0.3.0 added the ORCHID thermodynamic state to every row and the export to ORCHID records. Version 0.2.0 added the scout. Version 0.1.0 was used for ten rounds of the ORCHID originals extraction: 35
 papers read by two independent readers through parallax-mcp, every disagreement settled on the page image, the prompt
-refined from 112 to 182 rules along the way. The scout and the state rules (183 to 191) have not yet been run on a real paper. 130 tests (two of them need a checkout of orchid-data), with planted faults for the checker, the fingerprint check, the packing block, the comparison
+refined from 112 to 182 rules along the way. The scout and the state rules (183 to 191) were first run on three papers for 0.4.0. 137 tests (two of them need a checkout of orchid-data), with planted faults for the checker, the fingerprint check, the packing block, the comparison
 lock on reopening and the renumbering of fixed rows.
 
 Next:
@@ -268,4 +279,4 @@ citation (GitHub's "Cite this repository" button):
 > Bustamante, M. E., & Arroyave, R. (2026). parallax: two independent readers and a reviewer for extracting printed
 > values from papers (Version 0.1.0) [Software]. Zenodo. https://doi.org/10.5281/zenodo.24793870
 
-The DOI above is that of Version 0.1.0; Versions 0.2.0 and 0.3.0 get their own DOI when their Zenodo record is published. The DOI 10.5281/zenodo.24793869 names all versions together and always resolves to the newest.
+The DOI above is that of Version 0.1.0; Versions 0.2.0 to 0.4.0 get their own DOI when their Zenodo record is published. The DOI 10.5281/zenodo.24793869 names all versions together and always resolves to the newest.

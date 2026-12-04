@@ -45,7 +45,7 @@ def test_a_partial_reading_is_reopened_not_thrown_away(project):
     assert call("reader_finish", key=ka, status="partial", note=note)[0]["errors"] == 1
     call("reader_write_rows", key=kb, rows=[row(1), sec_row()])
     call("reader_finish", key=kb, status="done")
-    assert "both readers must pass" in call("compare", paper="T001")[0]["error"]
+    assert "finished partial" in call("compare", paper="T001")[0]["error"]
 
     reason = "B found the heat capacity; let A finish"  # the kind of leak the reader must never see
     out = call("reopen_reading", paper="T001", reader="A", reason=reason, by="Opus")[0]
@@ -87,6 +87,7 @@ def test_a_reading_that_stopped_unfinished_is_resumed_with_its_rows(project):
     b = brief(ka2)
     assert b["rows_in_file"] == 1 and b["finished"] is None and "stopped before you finished" in b["reopened"]
     assert "1 rows written" in b["your_earlier_note"] and "p.1" in b["your_earlier_note"]
+    assert "Rows by page: p.1 (1)" in b["your_earlier_note"]
     assert reason not in json.dumps(b)
     call("reader_write_rows", key=ka2, rows=[sec_row()])
     assert call("reader_finish", key=ka2, status="done")[0]["errors"] == 0
@@ -269,3 +270,18 @@ def test_arguments_sent_as_text_are_converted(project):
         res = handle_request({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
                               "params": {"name": name, "arguments": bad}})["result"]
         assert res["isError"] and "bad arguments" in res["content"][0]["text"], bad
+
+
+def test_a_partial_reading_without_errors_is_not_compared(project):
+    """No volume limit: a reader that stops by choice is reopened, never compared."""
+    keys = call("pack", paper="T001")[0]
+    call("reader_write_rows", key=keys["key_A"], rows=[row(1)])
+    call("reader_finish", key=keys["key_A"], status="partial", note="table I left for its size")
+    call("reader_write_rows", key=keys["key_B"], rows=[row(1)])
+    call("reader_finish", key=keys["key_B"], status="done")
+    assert "reader A of T001 finished partial" in call("compare", paper="T001")[0]["error"]
+    st = [r for r in call("status")[0]["rows"] if r["paper"] == "T001"][0]
+    assert st["next"].startswith("reopen reader A")
+    ka = call("reopen_reading", paper="T001", reader="A", reason="read to the end", by="test")[0]["key_A"]
+    call("reader_finish", key=ka, status="done")
+    assert "counts" in call("compare", paper="T001")[0]

@@ -16,7 +16,12 @@ else a paper prints as a property of a material with a value, so that values nob
 3. Write candidate rows with `reader_write_rows` as you go, numbered from 1 in reading order, as the prompt defines them.
 4. Run `reader_check`. Fix every ERROR with `reader_fix_rows`, by the line number the check gives. Never resend the
    whole file. Check again until 0 errors.
-5. Call `reader_finish` with status done, or partial with a note naming the pages not viewed.
+5. Call `reader_finish` with status done.
+
+There is no volume limit. A value is a value: every printed value gets its row, in every table however long
+(every drop, every run, every column, every fit parameter). The size of a table or the effort left is never a reason
+to skip it, summarize it or finish as partial; write a long table in batches of about 50 rows and go on to its last
+line. Partial is only for a reading the system cuts off.
 
 You decide nothing about relevance, and you do not try to match any list of categories: write every property and value
 you see, and say in `note` when you were unsure. A wrong row is worse than a missing row, but a missing candidate is
