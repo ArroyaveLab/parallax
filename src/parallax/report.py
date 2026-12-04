@@ -1,8 +1,9 @@
 """A one-page report of a project, for a reader who does not read code.
 
 It shows every paper's stage and what it waits for, the disagreement per prompt version (the measure of the refining
-loop), what caused the disagreements, the rules the loop added or declined, and the disagreements still unsettled.
-The page is a single HTML file with no scripts, written next to the project's prompt.
+loop), what caused the disagreements, the rules the loop added or declined, what the scout found and how the user
+decided it, and what is still open. The page is a single HTML file with no scripts, written next to the project's
+prompt.
 """
 from __future__ import annotations
 
@@ -12,7 +13,7 @@ from datetime import date
 from html import escape
 
 from .project import Extraction
-from .state import Cause, Stage
+from .state import Cause, Decision, Stage
 
 CAUSE_LABEL = {
     Cause.RULE_UNCLEAR: "prompt unclear",
@@ -33,9 +34,12 @@ COLORS = {"light": ["#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#b3b
           "dark": ["#338ced", "#e76624", "#00a888", "#d28e05", "#e24d8b", "#5c5c5c"]}
 STAGE_LABEL = {
     Stage.LISTED: "entered", Stage.PACKED: "packed", Stage.READING: "being read", Stage.CHECKING: "being checked",
-    Stage.READY_TO_COMPARE: "ready to compare", Stage.SETTLING: "settling", Stage.READY_TO_FILE: "ready to file",
-    Stage.LEARNING: "waiting for rules", Stage.CONCLUDED: "concluded", Stage.DROPPED: "dropped",
+    Stage.READY_TO_COMPARE: "ready to compare", Stage.SETTLING: "settling", Stage.SCOUTING: "waiting for the scout",
+    Stage.READY_TO_FILE: "ready to file", Stage.LEARNING: "waiting for rules",
+    Stage.DECIDING: "waiting for the user's decisions", Stage.CONCLUDED: "concluded", Stage.DROPPED: "dropped",
 }
+DECISION_LABEL = {Decision.RELEVANT: "relevant", Decision.NOT_RELEVANT: "not relevant", Decision.UNSURE: "unsure",
+                  Decision.NOT_COVERED: "not the pair's value"}
 
 
 @dataclass
@@ -120,6 +124,39 @@ def chart(rounds: list[Round]) -> str:
     return f"<div class='legend'>{legend}</div>{''.join(parts)}"
 
 
+@dataclass
+class Scout:
+    """What the scout found, per paper, and where each candidate the pair did not read stands with the user."""
+    papers: list[list[str]]
+    decided: list[list[str]]
+    waiting: list[list[str]]
+    total: int = 0
+    covered: int = 0
+
+
+def _scout(papers) -> Scout:
+    out = Scout([], [], [])
+    for _, p in papers:
+        if p.candidates is None:
+            continue
+        cands = list(p.candidates.values())
+        out.total += len(cands)
+        out.covered += sum(c.covered for c in cands)
+        count = {d: sum(not c.covered and c.decision is d for c in cands) for d in Decision}
+        out.papers.append([escape(p.id), str(len(cands)), str(sum(c.covered for c in cands)),
+                           str(count[Decision.RELEVANT]), str(count[Decision.NOT_RELEVANT]),
+                           str(sum(c.open for c in cands))])
+        for c in cands:
+            where = [escape(c.id), f"p.{escape(c.page)}", escape(c.material), escape(c.prop), escape(c.value)]
+            if c.open:
+                out.waiting.append(where + ["unsure" if c.decision is Decision.UNSURE else ""])
+            elif not c.covered:
+                rule = (f"declined: {escape(c.rule or '')}" if c.rule_declined else escape(c.rule or "")) \
+                    if c.decision is Decision.RELEVANT else ""
+                out.decided.append(where + [DECISION_LABEL[c.decision], escape(c.user_words), escape(c.reason), rule])
+    return out
+
+
 def _table(head: list[str], rows: list[list[str]], empty: str) -> str:
     if not rows:
         return f"<p class='muted'>{escape(empty)}</p>"
@@ -146,6 +183,13 @@ def build(ex: Extraction) -> str:
                     f"{_pct(a.share(a.disagreements))} to {_pct(b.share(b.disagreements))} of compared lines, and "
                     f"the share caused by an unclear prompt from {_pct(a.share(a.counts[0]))} to "
                     f"{_pct(b.share(b.counts[0]))}.")
+    scout = _scout(papers)
+    if scout.papers:
+        n_dec, n_wait = len(scout.decided), len(scout.waiting)
+        summary += (f" The scout read {len(scout.papers)} paper{'s' * (len(scout.papers) != 1)} and listed "
+                    f"{scout.total} values: {scout.covered} {'is' if scout.covered == 1 else 'are'} also in the "
+                    f"pair's rows, {n_dec} {'was' if n_dec == 1 else 'were'} decided by the user, {n_wait} "
+                    f"wait{'s' * (n_wait == 1)} for a decision.")
 
     paper_rows = []
     for f, p in sorted(papers, key=lambda fp: (fp[1].stage is Stage.CONCLUDED, fp[0].root.name, fp[1].id)):
@@ -167,7 +211,7 @@ def build(ex: Extraction) -> str:
     log = ex.prompt_dir / "rules.jsonl"
     added = [json.loads(x) for x in log.read_text(encoding="utf-8").splitlines() if x.strip()] if log.exists() else []
     rule_rows = [[str(r["rule"]), escape(r["title"]), escape(r["text"]),
-                  escape(", ".join(r["items"]) or "basis: " + r.get("basis", "")),
+                  escape(", ".join(r["items"] + r.get("candidates", [])) or "basis: " + r.get("basis", "")),
                   escape(r.get("by", "")), f"<code>{escape(r['version_before'])}</code> to "
                   f"<code>{escape(r['version_after'])}</code>"] for r in added]
     declined = [[escape(i.id), escape(i.rule or "")] for _, p in papers for i in p.items.values() if i.rule_declined]
@@ -200,7 +244,8 @@ code{{font-size:12px}} .legend{{display:flex;flex-wrap:wrap;gap:.4em 1.2em;font-
 </style></head><body>
 <h1>{escape(name)}</h1>
 <p class="muted">parallax report, {date.today().isoformat()}. Two independent readers per paper; a reviewer settles
-each disagreement on the page image.</p>
+each disagreement on the page image. A scout, where one was packed, lists every value of a material the page prints,
+and the user decides each one the pair did not read.</p>
 <p>{summary}</p>
 
 <h2>Is the refining loop working?</h2>
@@ -223,11 +268,22 @@ disagreed on; the colors say why. A falling "prompt unclear" part means the rule
 <h2>Rules declined, with the reason</h2>
 {_table(["Disagreement", "Reason"], declined, "None declined.")}
 
+<h2>What the scout found</h2>
+<p class="muted">Values the scout listed, how many the pair's rows already hold, and the user's decisions on the
+rest. A relevant value becomes a rule for the pair, or a reason why not.</p>
+{_table(["Paper", "Values listed", "In the pair's rows", "Relevant", "Not relevant", "Waiting for the user"],
+        scout.papers, "No scout was packed.")}
+<p class="muted">The user's decisions, in the user's own words:</p>
+{_table(["Candidate", "Page", "Material", "Property", "Value", "Decision", "User's words", "Reason", "Rule"],
+        scout.decided, "None decided yet.")}
+
 <h2>Still open</h2>
 <p class="muted">Disagreements not yet settled on the page image:</p>
 {_table(["Disagreement", "Page", "Value", "Kind"], waiting, "None.")}
 <p class="muted">Settled as "prompt unclear" but without a rule or a reason yet:</p>
 {_table(["Disagreement", "Page", "Value"], no_rule, "None.")}
+<p class="muted">Scout values waiting for the user's decision:</p>
+{_table(["Candidate", "Page", "Material", "Property", "Value", "Note"], scout.waiting, "None.")}
 </body></html>
 """
 

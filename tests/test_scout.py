@@ -148,6 +148,36 @@ def test_scoreboard_counts_what_the_scout_found(project):
     assert sb["scout"]["relevant_share"] == round(1 / sb["lines"], 4)
 
 
+def test_the_report_shows_the_scout_and_the_users_decisions(project):
+    def page():
+        call("report")
+        return (project / "report.html").read_text(encoding="utf-8")
+
+    ks = three_readers(project)
+    call("compare", paper="T001")
+    assert "waiting for the scout" in page()   # a paper at the scout's stages has a label, no crash
+
+    call("reader_finish", key=ks, status="done")
+    call("filter_candidates", paper="T001")
+    html = page()
+    assert "The scout read 1 paper and listed 3 values: 1 is also in the pair's rows, 0 were decided" in html
+    assert "<td>T001-S3</td><td>p.1</td><td>orthophosphates</td><td>calorimeter temperature</td>" in html
+
+    settled = project / "settled.jsonl"
+    settled.write_text(json.dumps(row(1)) + "\n", encoding="utf-8")
+    call("file_paper", paper="T001", output=str(settled), by="Opus")
+    assert "<td>waiting for the user's decisions</td>" in page()
+    call("decide_candidates", candidates=["T001-S3"], decision="not_relevant", reason="a method setting",
+         user_words="not a <material> property", by="Opus")
+    call("decide_candidates", candidates=["T001-S2"], decision="relevant", user_words="yes, keep it", by="Opus")
+    rule, _ = call("add_rule", title="Heat capacity in prose is a row.", text="Read it.", by="Opus",
+                   candidates=["T001-S2"])
+    html = page()
+    assert "not a &lt;material&gt; property" in html and "<material>" not in html
+    assert f"<td>relevant</td><td>yes, keep it</td><td></td><td>{rule['rule']}</td>" in html
+    assert "<td>T001-S2</td>" in html and "2 were decided by the user, 0 wait for a decision" in html
+
+
 def test_the_next_paper_waits_for_the_decisions(project, tmp_path):
     ks = three_readers(project)
     call("compare", paper="T001")
