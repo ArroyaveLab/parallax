@@ -22,11 +22,13 @@ CELLS: list[tuple[str, str]] = [
 
 Two independent readers extract every printed value of a paper; a reviewer settles each place they disagree on the
 page image; every disagreement that comes from an unclear prompt becomes a new prompt rule, so the next paper's
-readers disagree less.
+readers disagree less. A third reader, the scout, lists every property of a material printed with a value, without the
+prompt's categories, so a value nobody asked for is not lost; the user decides each one the pair did not read.
 
-This notebook runs one full round and a second round with the refined prompt. In real use each reading is done by a
-`parallax-reader` agent through parallax-mcp, holding only its own key. Here the two readings are written by hand,
-so the notebook runs anywhere in a few seconds. The paper is a one-page PDF generated below."""),
+This notebook runs one full round with a scout and a second round with the refined prompt. In real use each reading
+is done by a `parallax-reader` or `parallax-scout` agent through parallax-mcp, holding only its own key. Here the
+readings are written by hand, so the notebook runs anywhere in a few seconds. The paper is a one-page PDF generated
+below."""),
     ("code", """import json
 import os
 import tempfile
@@ -71,11 +73,12 @@ rec = ex.add_paper("D001", downloads / "Demo_2001_Phosphates.pdf", doi="10.0000/
 print("prompt version", ex.prompt_version())
 print({k: rec[k] for k in ("ledger_id", "file", "pages")}, "fingerprint", rec["sha256"][:12])
 print("PDFs inside the project:", len(list(project.rglob("*.pdf"))))"""),
-    ("md", """## Two sealed readings
+    ("md", """## Three sealed readings
 
-`pack` builds one packet per reader and returns its key. A reader's key opens its own packet only: the paper, the
-prompt as it was at packing, and its own rows. Only the key's hash is stored."""),
-    ("code", """keys = {r: ex.pack("D001", r) for r in "AB"}
+`pack` builds one packet per reader and returns its key; reader `S` is the scout. A key opens its own packet only:
+the paper, the prompt as it was at packing (the scout gets its own prompt, never the pair's), and its own rows. Only
+the key's hash is stored."""),
+    ("code", """keys = {r: ex.pack("D001", r) for r in "ABS"}
 print(ex.ledger.paper("D001").next_action())
 
 def row(n, paper, ledger_id, value, quote, unc="", **kw):
@@ -99,6 +102,22 @@ for r, rows in readings.items():
     pk = ex.open_packet(keys[r])
     write_lines(pk, pk.output, rows, "replace")
     print(r, finish(ex, pk, "done"))"""),
+    ("md", """The scout writes each value with the material and property as the page names them. It lists the two values
+and one more: the temperature of the calorimeter, printed in the first sentence."""),
+    ("code", """CALORIMETRY = ("measured by high temperature oxide melt solution calorimetry "
+               "in sodium molybdate at 975 K")
+
+def scout_row(n, material, prop, value, unit, quote):
+    return {"paper": paper, "ledger_id": "D001", "row": n, "material": material, "property": prop,
+            "value_printed": value, "unit": unit, "source": "this work", "location": "p.1, text", "quote": quote,
+            "image_checked": "p.1", "note": ""}
+
+pk = ex.open_packet(keys["S"])
+write_lines(pk, pk.output, [scout_row(1, "ScPO4", "enthalpy of formation", "-209.8", "kJ/mol", QUOTE),
+                            scout_row(2, "LuPO4", "heat capacity at 298 K", "101.7", "J/(mol K)", SECOND),
+                            scout_row(3, "orthophosphates", "calorimeter temperature", "975", "K", CALORIMETRY)],
+            "replace")
+print("S", finish(ex, pk, "done"))"""),
     ("md", """## Compare and settle
 
 Readings are paired on the page and the printed number. Every line that is not agreed becomes a disagreement with
@@ -117,8 +136,27 @@ follow the prompt as written, which does not say whether a value stated in runni
                  basis="p.1 image, second sentence")
 settled = ex.root / "output" / "D001_settled.jsonl"
 settled.write_text("".join(json.dumps(r) + "\\n" for r in readings["A"]), encoding="utf-8")
-ex.ledger.record(Kind.FILED, "D001", "reviewer", output=str(settled.relative_to(ex.root)))
 print(ex.ledger.paper("D001").stage.value, "-", ex.ledger.paper("D001").next_action())"""),
+    ("md", """## The scout's candidates
+
+`filter_candidates` links each scout value to the pair's rows that print the same value on the same page with a
+matching quote. Linked values are shown, never hidden; every other one waits for the user. The paper can be filed
+once its candidates are filtered; it is concluded only when the user has decided them."""),
+    ("code", """print(ex.filter_candidates("D001"))
+ex.ledger.record(Kind.FILED, "D001", "reviewer", output=str(settled.relative_to(ex.root)))
+print(ex.ledger.paper("D001").stage.value, "-", ex.ledger.paper("D001").next_action())
+for g in ex.candidate_groups("D001"):
+    for c in g["candidates"]:
+        print(c["id"], g["property"], c["value"], "p." + c["page"])
+covered = [c for g in ex.candidate_groups("D001", include_covered=True) for c in g["candidates"] if c["covered_by"]]
+print({c["id"]: c["covered_by"] for c in covered})"""),
+    ("md", """The user, not the reviewer, decides an open candidate, and the decision keeps the user's own words. Here
+the calorimeter temperature is a setting of the method, not a property of a material. A candidate the user calls
+relevant would instead get a rule for the pair, through the loop below."""),
+    ("code", """out = ex.decide_candidates(["D001-S3"], "not_relevant", by="reviewer",
+                           user_words="a method setting, not a property; skip it",
+                           reason="calorimeter temperature, a method setting")
+print(out["decided"], out["decision"], "-", out["next"]["D001"])"""),
     ("md", """## The refining loop
 
 The next paper cannot be packed while a `rule_unclear` disagreement has no rule (or a written reason for none)."""),
@@ -132,7 +170,7 @@ except Exception as e:
                   "figure or a sentence.", [item.id], by="reviewer")
 print(out)
 prompt = (ex.prompt_dir / "PROMPT.md").read_text(encoding="utf-8")
-print(prompt[prompt.index(f"{out['rule']}. **"):][:240])
+print(prompt[prompt.index(f"{out['rule']}. **"):].split("\\n\\n")[0])
 print(ex.ledger.paper("D001").stage.value)"""),
     ("md", """## Round two, read with the new rule
 
@@ -150,7 +188,9 @@ settled.write_text("{}\\n", encoding="utf-8")
 ex.ledger.record(Kind.FILED, "D002", "reviewer", output=str(settled.relative_to(ex.root)))
 for r in ex.scoreboard()["rounds"]:
     print(r["prompt_version"], r["papers"], f"disagreement {r['disagreement_share']:.0%}",
-          f"prompt unclear {r['rule_unclear_share']:.0%}")"""),
+          f"prompt unclear {r['rule_unclear_share']:.0%}")
+    if "scout" in r:
+        print("   scout", {k: r["scout"][k] for k in ("candidates", "covered", "relevant", "undecided")})"""),
     ("md", """## The report
 
 `python -m parallax report` (or the `report` tool of parallax-mcp) writes one page for the project: every paper's

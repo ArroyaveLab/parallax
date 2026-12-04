@@ -283,7 +283,7 @@ Until 0.5.0 a figure got one `figure only` row and its points were never read. N
 | `src/parallax/cli.py` | the commands above |
 | `src/parallax_mcp/server.py` | parallax-mcp |
 | `.claude/agents/parallax-reader.md`, `parallax-scout.md` | the reader and scout agents |
-| `examples/walkthrough.ipynb` | one round and a refined second round on a generated paper, with its outputs; rebuilt and run by `scripts/build_walkthrough.py` (needs `pip install -e .[notebook]`) |
+| `examples/walkthrough.ipynb` | one round with two readers and a scout, the user's decision on the scout's candidate, and a refined second round on a generated paper, with its outputs; rebuilt and run by `scripts/build_walkthrough.py` (needs `pip install -e .[notebook]`) |
 | `tests/` | planted cases for the checker (on a generated PDF), the comparison, the ledger, the commands and the server |
 
 ## Status
