@@ -7,6 +7,13 @@ convert with the reason. It converts, it never guesses: a missing temperature, c
 basis is a gap in the report, not a default. The one default ORCHID itself states is the pressure (101325 Pa when none
 is printed), and that is left to ORCHID by writing no pressure.
 
+Each printed phase label gets the model phase it names in ORCHID's phase registry (phases/systems/<SYS>.json of an
+orchid-data checkout) the way ORCHID's own phase rule maps one: the TDB phase name, a standard structure name (fcc,
+bcc, hcp), a liquid, or the formula of the one registry compound with that composition. Any other label (a Greek
+letter, a mineral name) is mapped only by the user's decision, kept in the project's phase_map.json; the report lists
+the labels still unmapped. A value read off a figure has no place in an ORCHID record yet (ORCHID's figure-reading
+pilot will define one), so it is converted, held apart in <stem>_figure_values.jsonl and kept out of the records.
+
 The records are checked by ORCHID's own validator (`python contributions/tools/orchid_contrib.py validate FILE`);
 the tests run it when an orchid-data checkout is present.
 """
@@ -18,6 +25,15 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .compare import first_number
+
+# The structure names ORCHID's phase rule (tools/phase_rule.py, STANDARD_NAMES) maps without a decision.
+STANDARD_NAMES = {"fcc": "FCC_A1", "(fcc)": "FCC_A1", "bcc": "BCC_A2", "(bcc)": "BCC_A2", "hcp": "HCP_A3",
+                  "(hcp)": "HCP_A3", "sigma": "SIGMA", "\u03c3": "SIGMA", "a1": "FCC_A1", "a2": "BCC_A2",
+                  "a3": "HCP_A3"}
+LIQUID_WORD = re.compile(r"(?i)liq(?!uidus)|\bmelt\b|molten|^\s*\(?L\)?\s*$")
+# "Fe-0.95 at. pct Mn", "28.4 %at. Mn", "Fe-30 wt.% Ga": a sample's composition written where its phase belongs.
+COMPOSITION_LABEL = re.compile(r"(?i)\d\s*(?:%|at\.?\s*(?:pct|%)|wt\.?|mol\.?\s*%|pct)|^\s*[A-Z][a-z]?\s*-\s*\d")
+THOUSANDS = re.compile(r"^[-+\u2212]?\d{1,3}(?:,\d{3})+(?:\.\d+)?$")
 
 # Contributable property codes and their release units, from contributions/SCHEMA.md of orchid-data.
 RELEASE_UNIT = {
@@ -45,23 +61,13 @@ REFERENCE_PHASES = {"bcc": "BCC_A2", "fcc": "FCC_A1", "hcp": "HCP_A3", "graphite
                     "liquid": "LIQUID", "gas": "GAS", "diatomic gas": "GAS", "ideal gas": "GAS", "vapor": "GAS",
                     "vapour": "GAS"}
 
-# printed energy and entropy units (spaces, dots and brackets dropped, lower case)
-# -> (factor to kJ/mol or J/mol/K, per atom)
-ENERGY_UNITS = {"kj/mol": (1.0, False), "kjmol-1": (1.0, False), "kj/mole": (1.0, False), "kjmol^-1": (1.0, False),
-                "j/mol": (1e-3, False), "jmol-1": (1e-3, False), "kcal/mol": (CAL_J, False),
-                "kcal/mole": (CAL_J, False),
-                "kcalmol-1": (CAL_J, False), "cal/mol": (CAL_J * 1e-3, False), "cal/mole": (CAL_J * 1e-3, False),
-                "kj/mol-atom": (1.0, True), "kj/g-atom": (1.0, True), "kj/molofatoms": (1.0, True),
-                "ev/atom": (EV_KJ_PER_MOL, True), "j/mol-atom": (1e-3, True), "kcal/g-atom": (CAL_J, True),
-                "kcal/mol-atom": (CAL_J, True)}
-ENTROPY_UNITS = {"j/molk": (1.0, False), "j/mol/k": (1.0, False), "jmol-1k-1": (1.0, False),
-                 "jmol^-1k^-1": (1.0, False),
-                 "cal/molk": (CAL_J, False), "cal/mol/k": (CAL_J, False), "calmol-1k-1": (CAL_J, False),
-                 "j/mol-atom/k": (1.0, True), "j/g-atom/k": (1.0, True), "j/g-atomk": (1.0, True),
-                 "cal/g-atom/k": (CAL_J, True), "cal/g-atomk": (CAL_J, True), "cal/mol-atom/k": (CAL_J, True)}
+# Energy units in kJ; amounts per mole (of what the paper's basis says), per mole of atoms or per formula unit; the
+# temperature of an entropy unit (a "deg" in cal/deg mol is a kelvin of difference).
+ENERGY_NUMERATOR = {"kj": 1.0, "j": 1e-3, "mj": 1e3, "kcal": CAL_J, "cal": CAL_J * 1e-3, "ev": EV_KJ_PER_MOL}
+AMOUNTS = {"mol": "mol", "mole": "mol", "mol-atom": "atom", "mole-atom": "atom", "g-atom": "atom", "gatom": "atom",
+           "g-at": "atom", "atom": "atom", "at": "atom", "fu": "fu", "formula-unit": "fu"}
+PER_KELVIN = {"k", "deg", "\u00b0k", "degk", "\u00b0"}
 PLAIN_UNITS = {
-    "PARTIAL_ENTHALPY": {"kj/mol": 1.0, "kj/mole": 1.0, "j/mol": 1e-3, "kcal/mol": CAL_J, "kcal/mole": CAL_J},
-    "CHEMICAL_POTENTIAL": {"kj/mol": 1.0, "kj/mole": 1.0, "j/mol": 1e-3, "kcal/mol": CAL_J, "kcal/mole": CAL_J},
     "ACTIVITY": {"": 1.0, "1": 1.0}, "ACTIVITY_COEFFICIENT": {"": 1.0, "1": 1.0},
     "EMF": {"mv": 1.0, "v": 1000.0},
     "VAPOR_PRESSURE": {"pa": 1.0, "kpa": 1e3, "bar": 1e5, "atm": 101325.0, "mbar": 100.0,
@@ -79,6 +85,10 @@ class Report:
     records: list[dict] = field(default_factory=list)
     skipped: list[dict] = field(default_factory=list)
     warnings: list[dict] = field(default_factory=list)
+    figure_values: list[dict] = field(default_factory=list)   # converted, held out of the records
+    not_observed: list[dict] = field(default_factory=list)    # phases looked for and not found, by row
+    unmapped: dict[str, dict[str, int]] = field(default_factory=dict)   # system -> label -> rows
+    no_registry: set[str] = field(default_factory=set)
     without_property_code: int = 0
     not_a_state_value: int = 0
 
@@ -87,9 +97,69 @@ class Report:
         for s in self.skipped:
             for r in s["reasons"]:
                 reasons[r["code"]] = reasons.get(r["code"], 0) + 1
+        mapped = sum(1 for r in self.records for p in r["state"]["phases"] if p.get("model_phase"))
+        labels = sum(len(r["state"]["phases"]) for r in self.records)
         return {"exported": len(self.records), "skipped": len(self.skipped), "skipped_by_reason": reasons,
                 "warnings": len(self.warnings), "rows_without_property_code": self.without_property_code,
-                "rows_not_a_state_value": self.not_a_state_value}
+                "rows_not_a_state_value": self.not_a_state_value,
+                "figure_values_held": len(self.figure_values),
+                "phase_labels_mapped": f"{mapped} of {labels}",
+                "unmapped_phase_labels": {k: dict(sorted(v.items())) for k, v in sorted(self.unmapped.items())},
+                "systems_without_registry": sorted(self.no_registry),
+                "rows_with_phases_not_observed": len(self.not_observed)}
+
+
+class PhaseRegistry:
+    """The model phases of ORCHID's phase registry (phases/systems/<SYS>.json of an orchid-data checkout) and the
+    user's mapping decisions ({SYSTEM: {label: {"model_phase": ..., ...}}}, the project's phase_map.json)."""
+
+    def __init__(self, orchid_data: Path | None = None, decisions: dict | None = None):
+        self.root = Path(orchid_data) if orchid_data else None
+        self.decisions = {k.upper(): v for k, v in (decisions or {}).items()}
+        self._systems: dict[str, dict | None] = {}
+
+    def system(self, system: str) -> dict | None:
+        """{"names": {TDB phase name}, "compounds": {composition key: [phase names]}} or None without a registry."""
+        if system not in self._systems:
+            f = self.root / "phases" / "systems" / f"{system}.json" if self.root else None
+            if f is None or not f.exists():
+                self._systems[system] = None
+            else:
+                names, compounds = set(), {}
+                for ph in json.loads(f.read_text(encoding="utf-8")).get("phases", []):
+                    models = ph.get("models") or []
+                    names |= {str(m.get("phase_name", "")).upper() for m in models}
+                    keys = {composition_key(m.get("composition") or {}) for m in models if m.get("stoichiometric")}
+                    if models and all(m.get("stoichiometric") for m in models) and len(keys) == 1:
+                        compounds.setdefault(keys.pop(), []).append(models[0]["phase_name"].upper())
+                self._systems[system] = {"names": names, "compounds": compounds}
+        return self._systems[system]
+
+    def map(self, system: str, label: str) -> str | None:
+        reg = self.system(system)
+        if reg is None:
+            return None
+        decided = (self.decisions.get(system) or {}).get(label)
+        if decided:
+            mp = str(decided["model_phase"] if isinstance(decided, dict) else decided).upper()
+            return mp if mp in reg["names"] else None
+        key = re.sub(r"[\s-]+", "_", label.strip()).upper()
+        for name in (key, STANDARD_NAMES.get(label.strip().lower())):
+            if name and name in reg["names"]:
+                return name
+        if LIQUID_WORD.search(label) and "LIQUID" in reg["names"]:
+            return "LIQUID"
+        f = parse_formula(label)
+        if f and sorted(f) == sorted(system.split("-")):
+            hits = reg["compounds"].get(composition_key(f), [])
+            if len(hits) == 1:
+                return hits[0]
+        return None
+
+
+def composition_key(c: dict) -> tuple:
+    tot = sum(float(v) for v in c.values()) or 1.0
+    return tuple(sorted((str(k).upper(), round(float(v) / tot, 4)) for k, v in c.items()))
 
 
 class Gap(Exception):
@@ -99,7 +169,43 @@ class Gap(Exception):
 
 
 def canon_unit(u: str) -> str:
-    return re.sub(r"[\s().·*]", "", str(u or "").lower().replace("−", "-").replace("⁻¹", "-1"))
+    s = str(u or "").lower().replace("−", "-").replace("⁻¹", "-1").replace("^", "").replace("\u2103", "\u00b0c")
+    return re.sub(r"[\s().·*]", "", s)
+
+
+@dataclass(frozen=True)
+class EnergyUnit:
+    kj: float            # the numerator in kJ
+    amount: str          # "mol" (basis from the paper), "atom" or "fu"
+    per_kelvin: bool
+
+
+def parse_energy_unit(u: str) -> EnergyUnit | None:
+    """An energy or entropy unit as printed (kJ mol^-1, J/(mol K), cal/deg. mol., J/K mol, kJ/g-atom, eV/atom), or
+    None when it is not one. Everything after a slash divides, as in J/mol K."""
+    s = str(u or "").lower().replace("−", "-").replace("⁻¹", "-1").replace("^", "")
+    s = s.replace("f.u.", "fu").replace("formula unit", "formula-unit")
+    s = re.sub(r"\bmole? of atoms?\b", "mol-atom", s)
+    s = re.sub(r"\bg[ .-]*atoms?\b", "g-atom", s)
+    s = re.sub(r"[()\[\]·*.]", " ", s)
+    s = re.sub(r"(-1)(?=[a-z°])", r"\1 ", s)                       # jmol-1k-1 -> jmol-1 k-1
+    s = re.sub(r"\b(kj|kcal|cal|mj|ev|j)(?=mol|k\b|k-1|deg)", r"\1 ", s)   # jmol-1 -> j mol-1
+    head, *rest = s.split("/")
+    num, den = [], [t for part in rest for t in part.split()]
+    for t in head.split():
+        (den if t.endswith("-1") else num).append(t[:-2] if t.endswith("-1") else t)
+    if len(num) != 1 or num[0] not in ENERGY_NUMERATOR:
+        return None
+    amounts = [AMOUNTS[t] for t in den if t in AMOUNTS]
+    kelvins = [t for t in den if t in PER_KELVIN]
+    if len(amounts) == 2 and "mol" in amounts and amounts != ["mol", "mol"]:   # mol f.u., mol atom
+        den = [t for t in den if AMOUNTS.get(t) != "mol"]
+        amounts.remove("mol")
+    if len(amounts) != 1 or len(kelvins) > 1 or len(amounts) + len(kelvins) != len(den):
+        return None
+    if num[0] == "ev" and amounts[0] == "mol":
+        return None
+    return EnergyUnit(ENERGY_NUMERATOR[num[0]], amounts[0], bool(kelvins))
 
 
 def parse_formula(label: str) -> dict[str, float] | None:
@@ -126,11 +232,11 @@ def system_of(row: dict) -> list[str]:
 
 def parse_temperature(printed: str) -> float:
     s = str(printed or "").strip()
-    m = re.fullmatch(r"(?:about|approx\.?|~)?\s*(-?\d+(?:\.\d+)?)\s*(K|°\s*K|°\s*C|º\s*C|deg\.?\s*C|C)", s, re.I)
+    m = re.fullmatch(r"(?:about|approx\.?|~)?\s*(-?\d+(?:\.\d+)?)\s*(K|°\s*K|°\s*C|º\s*C|deg\.?\s*C|C|\u2103)", s, re.I)
     if not m:
         raise Gap("temperature_unparsed", f"state.temperature_printed {printed!r} is not one number with K or °C")
     v, unit = float(m.group(1)), m.group(2).upper().replace(" ", "")
-    if unit.endswith("C"):
+    if unit.endswith("C") or unit == "\u2103":
         return round(v + 273.15, 6)
     return 298.15 if v == 298.0 else v   # ORCHID stores a printed 298 K as 298.15 K
 
@@ -149,20 +255,19 @@ def convert_value(code: str, row: dict, state: dict, atoms: float | None) -> tup
     if code in TEMPERATURE_PROPS:
         if unit in ("k", "°k"):
             return 1.0, 0.0, 1.0
-        if unit in ("°c", "c", "degc", "ºc"):
+        if unit in ("°c", "c", "degc", "ºc", "\u2103"):
             return 1.0, 273.15, 1.0
         raise Gap("unit_unrecognised", f"unit {row.get('unit')!r} of a temperature is not K or °C")
-    if code in ENERGY_PROPS + ENTROPY_PROPS:
-        table = ENERGY_UNITS if code in ENERGY_PROPS else ENTROPY_UNITS
-        if unit not in table:
+    if code in ENERGY_PROPS + ENTROPY_PROPS + MOLAR_ENERGY_PROPS:
+        eu = parse_energy_unit(row.get("unit"))
+        molar = code in MOLAR_ENERGY_PROPS
+        if eu is None or eu.per_kelvin != (code in ENTROPY_PROPS) or (molar and eu.amount != "mol"):
             raise Gap("unit_unrecognised", f"unit {row.get('unit')!r} is not one the export converts for {code}")
-        scale, per_atom = table[unit]
-        if code in ENTROPY_PROPS and unit.startswith(("j/mol-atom", "j/g-atom", "cal/g", "cal/mol-atom")):
-            per_atom = True
-        if per_atom:
+        scale = eu.kj * (1000.0 if code in ENTROPY_PROPS else 1.0)   # entropies go to J/mol-atom/K
+        if molar or eu.amount == "atom":
             return scale, 0.0, 1.0
-        basis = state.get("unit_basis")
-        if basis == "per mole of atoms":
+        basis = "per mole of formula unit" if eu.amount == "fu" else state.get("unit_basis")
+        if basis == "per mole of atoms" or atoms == 1.0:   # a pure element: its mole is a mole of atoms
             return scale, 0.0, 1.0
         if basis == "per mole of formula unit":
             if not atoms:
@@ -171,7 +276,7 @@ def convert_value(code: str, row: dict, state: dict, atoms: float | None) -> tup
             return scale, 0.0, atoms
         raise Gap("unit_basis_unstated", "the paper does not say whether the energy is per mole of atoms or of "
                   "formula units (state.unit_basis); ORCHID takes kJ/mol-atom only with the basis stated")
-    if code in MOLAR_ENERGY_PROPS or code in PLAIN_UNITS:
+    if code in PLAIN_UNITS:
         table = PLAIN_UNITS[code]
         if unit not in table:
             raise Gap("unit_unrecognised", f"unit {row.get('unit')!r} is not one the export converts for {code}")
@@ -220,17 +325,28 @@ def mole_fractions(c: dict, where: str) -> dict[str, float]:
     return {k: round(v, 10) for k, v in out.items()}
 
 
-def composition(state: dict, phases: list[str], code: str, els: list[str]) -> tuple[dict | None, list[dict]]:
-    overall = None
+def with_balance(c: dict[str, float], els: list[str]) -> tuple[dict[str, float], str | None]:
+    """A printed composition names the minor elements ("Fe-0.95 at. pct Mn", "28.4 %at. Mn, 0.0 %at. Co"): an element
+    printed as zero is not in the state, and the one element of the row's system left out is the balance."""
+    c = {k: v for k, v in c.items() if v > 0}
+    missing = [e for e in els if e not in c]
+    if len(missing) == 1 and set(c) <= set(els) and sum(c.values()) < 1:
+        return {**c, missing[0]: round(1.0 - sum(c.values()), 10)}, missing[0]
+    return c, None
+
+
+def composition(state: dict, phases: list[str], code: str,
+                els: list[str]) -> tuple[dict | None, list[dict], str | None]:
+    overall, balance = None, None
     if isinstance(state.get("composition"), dict):
-        overall = mole_fractions(state["composition"], "state.composition")
+        overall, balance = with_balance(mole_fractions(state["composition"], "state.composition"), els)
     elif code.split("_")[0] in ("HM", "GM", "SM", "LATTICE") and phases and len(phases) == 1 \
             and (f := parse_formula(phases[0])) and sorted(f) == els:
         # a compound: its stoichiometry
         overall = mole_fractions({"basis": "formula", "values": f}, "the phase formula")
     pcs = [{"phase": pc["phase"], "composition": mole_fractions(pc, f"state.phase_compositions[{i}]")}
            for i, pc in enumerate(state.get("phase_compositions") or [])]
-    return overall, pcs
+    return overall, pcs, balance
 
 
 def clip_quote(quote: str, printed: str) -> str:
@@ -258,33 +374,59 @@ def printed_page(location: str) -> tuple[str, bool]:
     return (m.group(1) if m else ""), False
 
 
-def convert_row(row: dict, contributor: dict) -> tuple[dict, list[str]]:
+def parse_value(v: str, decimal_point: bool) -> float:
+    """The row's value as a number. A comma between groups of three digits is a thousands comma only in a paper
+    that prints its decimals with a point; otherwise 42,863 could as well be 42.863."""
+    s = str(v).strip().replace("\u2212", "-")
+    if "," in s and decimal_point and THOUSANDS.match(s):
+        s = s.replace(",", "")
+    try:
+        return float(s)
+    except ValueError:
+        why = " (a decimal or a thousands comma: the paper prints no decimal point to tell)" if "," in s else ""
+        raise Gap("value_not_a_number", f"value {v!r} is not a single number{why}") from None
+
+
+def convert_row(row: dict, contributor: dict, decimal_point: bool = True,
+                registry: PhaseRegistry | None = None) -> tuple[dict, list[str]]:
     """One ORCHID record from one row, and warnings. Raises Gap for the first thing the row lacks."""
     code = row["property_code"]
     warns: list[str] = []
     if row.get("value_type") not in ("measured", "calculated", "cited"):
         raise Gap("value_type_not_exportable", f"value_type {row.get('value_type')!r} is not a value of a state")
+    if row.get("figure") and row.get("value_type") == "cited":
+        raise Gap("figure_value_cited", "a value read off a figure that shows another study's data is taken from "
+                  "that study's own paper, never from the figure that reprints it")
     state = row.get("state")
     if not isinstance(state, dict):
         raise Gap("no_state", "the row has no state (temperature, composition, reference state, unit basis)")
-    try:
-        value = float(str(row.get("value")).replace("−", "-"))
-    except ValueError:
-        raise Gap("value_not_a_number", f"value {row.get('value')!r} is not a single number") from None
+    value = parse_value(row.get("value"), decimal_point)
     phases = [str(p) for p in (row.get("phases") or []) if str(p).strip()]
     if not phases:
         raise Gap("no_phase", "the row names no phase; ORCHID needs the phase(s) of the state as printed")
+    if bad := [p for p in phases if COMPOSITION_LABEL.search(p)]:
+        raise Gap("phase_is_a_composition", f"{bad[0]!r} is a sample composition, not a phase; the phase it was "
+                  "measured in is named in phases and the composition goes in state.composition")
     els = system_of(row)
-    overall, pcs = composition(state, phases, code, els)
+    overall, pcs, balance = composition(state, phases, code, els)
     if overall:
         els = sorted(e for e, x in overall.items() if x > 0)   # the record's own system is the state's
+    if balance:
+        warns.append(f"{balance} is the balance of the printed composition ({state['composition'].get('printed', '')})")
     atoms = None
     if len(phases) == 1 and (f := parse_formula(phases[0])):
         atoms = sum(f.values())
     scale, offset, divisor = convert_value(code, row, state, atoms)
     release = round(value * scale / divisor + offset, 10)
     st: dict = {}
-    st["phases"] = [{"label": p} for p in phases]
+    system = "-".join(els)
+    if registry is not None:
+        st["phases"] = []
+        for p in phases:
+            mp = registry.map(system, p)
+            st["phases"].append({"label": p, **({"model_phase": mp} if mp else {})})
+    else:
+        st["phases"] = [{"label": p} for p in phases]
     if code in TEMPERATURE_PROPS:
         st["temperature_K"] = release
     else:
@@ -308,7 +450,12 @@ def convert_row(row: dict, contributor: dict) -> tuple[dict, list[str]]:
     if isinstance(rx, dict):
         st["reaction"] = {"printed": rx["printed"], **({"type": rx["type"]} if rx.get("type") else {})}
     if code in TEMPERATURE_PROPS and len(els) >= 2 and len(phases) < 2:
-        raise Gap("reaction_phases", "a reaction or transition needs the phases taking part")
+        # ORCHID's validator refuses one phase for any transition of an alloy, a magnetic one included
+        raise Gap("reaction_phases", "a reaction or transition needs the phases taking part, also a magnetic or "
+                  "structural one of one substance (Mn3Ga (ferromagnetic) and Mn3Ga (paramagnetic))")
+    if code in TEMPERATURE_PROPS and len(els) >= 2 and sorted(p.strip().upper() for p in phases) == els:
+        raise Gap("phases_are_elements", "the phases are the system's elements, not the phases taking part in the "
+                  "transition; ORCHID would read them as the pure elements")
     doi = str(row.get("doi") or "").strip()
     if not DOI_RE.match(doi):
         raise Gap("doi_missing", f"the paper's DOI {doi!r} is not a DOI")
@@ -324,7 +471,7 @@ def convert_row(row: dict, contributor: dict) -> tuple[dict, list[str]]:
     if m := re.search(r"Table\s+([A-Za-z0-9.]+)", str(row.get("location", ""))):
         prov["table"] = m.group(1)
     rec: dict = {
-        "contribution_type": "B", "system": "-".join(els), "property": code, "value": release,
+        "contribution_type": "B", "system": system, "property": code, "value": release,
         "unit": RELEASE_UNIT[code], "value_printed": str(row.get("value_printed", "")),
         "unit_printed": row.get("unit", ""),
         "state": st,
@@ -343,11 +490,20 @@ def convert_row(row: dict, contributor: dict) -> tuple[dict, list[str]]:
     return rec, warns
 
 
-def export_rows(rows: list[dict], contributor: dict) -> Report:
+def export_rows(rows: list[dict], contributor: dict, registry: PhaseRegistry | None = None) -> Report:
     """Convert settled rows. A row without a property code is counted, not reported; a row with one is converted or
-    listed with the reasons it could not be."""
+    listed with the reasons it could not be. With a registry every phase label gets its model phase where one is
+    known, and the labels left unmapped are counted by system."""
     rep = Report()
+    kept: dict[tuple, tuple[int, dict]] = {}   # one ORCHID datum per paper: the same value and state printed twice
+    point = {r.get("paper") for r in rows if re.search(r"\d\.\d", f"{r.get('value', '')} {r.get('value_printed', '')}")}
     for row in rows:
+        st = row.get("state") if isinstance(row.get("state"), dict) else {}
+        if st.get("phases_not_observed"):
+            rep.not_observed.append({"paper": row.get("paper"), "ledger_id": row.get("ledger_id"),
+                                     "row": row.get("row"), "system": row.get("system"), "phases": row.get("phases"),
+                                     "phases_not_observed": st["phases_not_observed"],
+                                     "temperature_printed": st.get("temperature_printed")})
         code = row.get("property_code")
         if code is None:
             rep.without_property_code += 1
@@ -362,28 +518,91 @@ def export_rows(rows: list[dict], contributor: dict) -> Report:
                                                       "text": f"{code} is not a contributable ORCHID property"}]})
             continue
         try:
-            rec, warns = convert_row(row, contributor)
+            rec, warns = convert_row(row, contributor, row.get("paper") in point, registry)
         except Gap as g:
             rep.skipped.append({**where, "reasons": [{"code": g.code, "text": g.text}]})
             continue
+        if registry is not None:
+            if registry.system(rec["system"]) is None:
+                rep.no_registry.add(rec["system"])
+            else:
+                for p in rec["state"]["phases"]:
+                    if not p.get("model_phase"):
+                        n = rep.unmapped.setdefault(rec["system"], {})
+                        n[p["label"]] = n.get(p["label"], 0) + 1
+        if row.get("figure"):
+            rep.figure_values.append({**where, "figure": row["figure"], "record": rec})
+            continue
+        key = datum_key(rec)
+        if key in kept:
+            i, first = kept[key]
+            # a table row is the paper's own record of the value; keep it before a sentence that repeats it
+            if "table" in rec["provenance"] and "table" not in rep.records[i]["provenance"]:
+                rep.records[i], kept[key] = rec, (i, where)
+                rep.warnings = [w for w in rep.warnings
+                                if w["row"] != first["row"] or w["ledger_id"] != first["ledger_id"]]
+                rep.warnings += [{**where, "text": w} for w in warns]
+                where, first = first, where
+            rep.skipped.append({**where, "reasons": [{"code": "same_datum", "text": (
+                f"the same value and state as row {first['row']} of the paper, which is exported; "
+                "ORCHID takes one record per datum")}]})
+            continue
+        kept[key] = (len(rep.records), where)
         rep.records.append(rec)
         rep.warnings += [{**where, "text": w} for w in warns]
     return rep
 
 
-def export_file(path: Path, contributor: dict) -> Report:
+def datum_key(rec: dict) -> tuple:
+    """What ORCHID's validator counts as one datum (orchid_contrib.dup_key): system, property, value, temperature,
+    phase labels, paper and compositions."""
+    st = rec["state"]
+    comp = json.dumps({k: round(v, 4) for k, v in sorted((st.get("overall_composition") or {}).items())})
+    pcs = json.dumps(sorted(json.dumps({k: round(v, 4) for k, v in sorted(pc["composition"].items())})
+                            for pc in st.get("phase_compositions") or []))
+    return (rec["system"], rec["property"], round(rec["value"], 6), round(st.get("temperature_K") or 0.0, 2),
+            tuple(sorted(p["label"] for p in st["phases"])), rec["provenance"]["doi"].lower(), comp, pcs)
+
+
+def load_decisions(path: Path) -> dict:
+    p = Path(path)
+    return json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
+
+
+def record_decisions(path: Path, system: str, labels: list[str], model_phase: str, by: str, words: str) -> int:
+    """Write the user's mapping of printed labels to a model phase into phase_map.json; returns the labels decided
+    for the system. A label decided again takes the new decision; the old one is kept under `superseded`."""
+    from datetime import datetime, timezone
+    data = load_decisions(path)
+    sysmap = data.setdefault(system, {})
+    when = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    for label in labels:
+        new = {"model_phase": model_phase, "by": by, "words": words, "at": when}
+        if label in sysmap:
+            old = sysmap[label]
+            new["superseded"] = [*old.pop("superseded", []), old]
+        sysmap[label] = new
+    Path(path).write_text(json.dumps(data, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
+    return len(sysmap)
+
+
+def export_file(path: Path, contributor: dict, registry: PhaseRegistry | None = None) -> Report:
     rows = [json.loads(x) for x in Path(path).read_text(encoding="utf-8").splitlines() if x.strip()]
-    return export_rows(rows, contributor)
+    return export_rows(rows, contributor, registry)
 
 
 def write(report: Report, out_dir: Path, stem: str) -> dict:
-    """<stem>.json (the records, for orchid_contrib.py validate), <stem>_not_exported.jsonl and <stem>_report.json."""
+    """<stem>.json (the records, for orchid_contrib.py validate), <stem>_not_exported.jsonl, <stem>_figure_values.jsonl
+    (values read off figures, held until ORCHID takes them) and <stem>_report.json."""
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / f"{stem}.json").write_text(json.dumps({"records": report.records}, indent=1, ensure_ascii=False),
                                           encoding="utf-8")
     (out_dir / f"{stem}_not_exported.jsonl").write_text(
         "".join(json.dumps(s, ensure_ascii=False) + "\n" for s in report.skipped), encoding="utf-8", newline="\n")
-    (out_dir / f"{stem}_report.json").write_text(json.dumps({**report.summary(), "warning_list": report.warnings},
-                                                            indent=1, ensure_ascii=False), encoding="utf-8")
+    (out_dir / f"{stem}_figure_values.jsonl").write_text(
+        "".join(json.dumps(s, ensure_ascii=False) + "\n" for s in report.figure_values), encoding="utf-8", newline="\n")
+    (out_dir / f"{stem}_report.json").write_text(json.dumps(
+        {**report.summary(), "phases_not_observed": report.not_observed, "warning_list": report.warnings},
+        indent=1, ensure_ascii=False), encoding="utf-8")
     return {"records": str(out_dir / f"{stem}.json"), **report.summary()}

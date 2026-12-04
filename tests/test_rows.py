@@ -174,3 +174,80 @@ def test_a_page_with_a_skipped_table_is_named():
     full = caption + [{"location": "p.1, Table VI", "quantity": "", "quote": f"{i}.{i % 7}3 {i + 100}.5"}
                       for i in range(1, 21)]
     assert not any("most printed decimal numbers" in w for w in coverage(full, paper, "x"))
+
+
+def figure_row(**kw):
+    from parallax.figures import digitise
+    pt = digitise(1, 2.0, None, [[100, 300], [500, 700]], [[400, 0], [100, 30]], [[300, 250]], figure="Fig. 2",
+                  x_label="T (K)")[0]
+    base = row(value=pt["y"], value_printed="", uncertainty="not stated", uncertainty_printed="",
+               location="p.1, Fig. 2, heating", figure=pt["figure_for_y"])
+    base.update(kw)
+    return base
+
+
+def test_a_digitised_value_is_redone_from_its_calibration(folder):
+    good = figure_row()
+    assert good["value"] == "15.00" and good["figure"]["at"] == "T (K) = 500.0"
+    assert errors(run(folder, [good])) == []
+    assert "not what the calibration gives" in " ".join(errors(run(folder, [figure_row(value="15.10")])))
+
+
+@pytest.mark.parametrize("change, want", [
+    ({"location": "p.1, Sec. 3"}, "location must name Fig. 2"),
+    ({"value_type": "calculated"}, "a calculated curve is not read"),
+    ({"value": "about 15"}, "value of a figure reading is one number"),
+])
+def test_what_a_figure_reading_needs(folder, change, want):
+    assert want in " ".join(errors(run(folder, [figure_row(**change)])))
+
+
+@pytest.mark.parametrize("field, want", [
+    ({"at": ""}, "figure.at gives where"),
+    ({"reading_uncertainty": 0}, "reading_uncertainty is a positive number"),
+    ({"how": "guessed"}, "figure.how is one of"),
+    ({"calibration": {}}, "a digitised reading keeps its calibration"),
+])
+def test_the_figure_field(folder, field, want):
+    r = figure_row()
+    r["figure"] = {**r["figure"], **field}
+    assert want in " ".join(errors(run(folder, [r])))
+
+
+def test_a_reading_by_eye_needs_no_calibration(folder):
+    r = figure_row()
+    r["figure"] = {"figure": "Fig. 2", "at": "T = 500 K", "how": "by eye", "reading_uncertainty": 1.0}
+    assert errors(run(folder, [r])) == []
+
+
+def test_a_difference_is_not_how_a_figure_is_read(folder):
+    r = row(difference={"printed": "-209.8", "kind": "figure_reading", "why": "read off Fig. 2"})
+    assert "carries the figure field" in " ".join(errors(run(folder, [r])))
+
+
+def test_phases_not_observed_is_a_list_of_names(folder):
+    ok = row(state={"temperature_printed": "975 K", "phases_not_observed": ["hexagonal phase"]})
+    assert errors(run(folder, [ok])) == []
+    bad = row(state={"temperature_printed": "975 K", "phases_not_observed": "hexagonal"})
+    assert "phases_not_observed is a list" in " ".join(errors(run(folder, [bad])))
+
+
+def test_phase_warnings():
+    from parallax.rows import phase_warnings
+    paper = {"raw": "The alloys of Fe and Mn order magnetically; the gamma phase is paramagnetic. " * 10,
+             "pages": ["x" * 3000]}
+    t = {"property_code": "TRANSITION_TEMPERATURE", "system": "Fe-Mn", "value_type": "measured"}
+    rows = [{"row": 1, "phases": ["Fe-0.95 at. pct Mn"], "system": "Fe-Mn"},
+            {"row": 2, "phases": ["gamma (paramagnetic)"], **t},
+            {"row": 3, "phases": ["gamma (paramagnetic)"], "note": "states not printed", **t},
+            {"row": 4, "phases": ["Fe", "Mn"], **t},
+            {"row": 5, "phases": ["martensite", "gamma (paramagnetic)"], **t},
+            {"row": 6, "phases": [], "system": "Fe-Mn", "property_code": "TRANSITION_TEMPERATURE",
+             "value_type": "method_detail"}]
+    w = "\n".join(phase_warnings(rows, paper, "x"))
+    assert "sample composition, not a phase; name the phase and put the composition in state.composition (rows 1)" in w
+    assert "a transition names one phase" in w and "(rows 2)" in w
+    assert "the system's elements as its phases (rows 4)" in w
+    assert "'martensite' is printed nowhere" in w and "'gamma'" not in w and "'paramagnetic'" not in w
+    scan = {"raw": "", "pages": ["", ""]}
+    assert not any("printed nowhere" in x for x in phase_warnings(rows, scan, "x"))

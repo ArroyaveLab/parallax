@@ -372,3 +372,20 @@ def test_a_second_settle_corrects_a_filed_paper_and_shows_what_changed(project, 
     refiled.write_text("{}\n", encoding="utf-8")
     assert call("file_paper", paper="T001", output=str(refiled), by="Opus")[0]["stage"] == "concluded"
     assert "stale_output" not in call("items", paper="T001", include_settled=True)[0]
+
+
+def test_a_reader_digitises_a_figure_and_sees_the_grid(project):
+    keys, _ = call("pack", paper="T001")
+    k = keys["key_A"]
+    img, res = call("reader_page_image", key=k, page=1, zoom=1.5, clip=[0, 0, 0.5, 0.5], grid=True)
+    assert img["grid"] is True and res["content"][-1]["type"] == "image"
+    out, _ = call("reader_digitise", key=k, page=1, zoom=1.5, clip=[0, 0, 0.5, 0.5], x_axis=[[100, 300], [500, 700]],
+                  y_axis=[[400, 0], [100, 30]], points=[[300, 250]], figure="Fig. 2", x_label="T (K)")
+    p = out["points"][0]
+    assert p["y"] == "15.00" and p["figure_for_y"]["calibration"]["zoom"] == 1.5
+    bad, _ = call("reader_digitise", key=k, page=1, x_axis=[[100, 300]], y_axis=[[400, 0], [100, 30]],
+                  points=[[300, 250]])
+    assert "two ticks" in bad["error"]
+    assert "error" in call("reader_digitise", key="not-a-key", page=1, x_axis=[[1, 1], [2, 2]],
+                           y_axis=[[1, 1], [2, 2]], points=[[1, 1]])[0]
+    assert "clip is" in call("reader_page_image", key=k, page=1, clip=[0.5, 0, 0.2, 1])[0]["error"]

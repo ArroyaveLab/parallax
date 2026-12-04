@@ -15,6 +15,7 @@ uncertainty printed next to a value must be in the row; every misprint in mispri
 """
 import csv
 import json
+import math
 import re
 import sys
 from pathlib import Path
@@ -34,7 +35,7 @@ REQUIRED = ("paper", "ledger_id", "row", "system", "value_type", "topic", "quant
 UNCERTAINTY = ("uncertainty", "uncertainty_meaning")
 FIELDS = REQUIRED + ("doi", "phases", "conditions", "unit", "uncertainty", "uncertainty_meaning", "method", "source", "quote",
                      "value_printed", "uncertainty_printed", "resolution", "note", "difference", "quote_unusable",
-                     "property_code", "state")
+                     "property_code", "state", "figure")
 # The thermodynamic state of a value, as ORCHID defines it (contributions/SCHEMA.md of orchid-data): the property code,
 # and in `state` the temperature, pressure, composition, reference state, reaction and the basis of the unit. A reader
 # writes what the paper prints; parallax.orchid_export converts it and lists what the paper does not give.
@@ -44,7 +45,15 @@ PROPERTY_CODES = ("INVARIANT_TEMPERATURE", "TRANSITION_TEMPERATURE", "PHASE_COMP
                   "LATTICE_A", "LATTICE_B", "LATTICE_C", "LATTICE_ALPHA", "LATTICE_BETA", "LATTICE_GAMMA", "MOLAR_VOLUME",
                   "BULK_MODULUS", "NONE")
 STATE_KEYS = ("temperature_printed", "pressure_printed", "composition", "phase_compositions", "reference_state",
-              "reaction", "unit_basis")
+              "reaction", "unit_basis", "phases_not_observed")
+# A value read off a figure (a data point, a point on a measured curve) carries `figure`: which figure, where on the
+# other axis it was read, how, and the reading uncertainty in the row's unit. A digitised reading also keeps the
+# axis calibration and the pixel, so the value can be redone.
+FIGURE_HOW = ("digitised", "by eye")
+FIGURE_TYPES = ("measured", "cited")
+# "Fe-0.95 at. pct Mn", "28.4 %at. Mn": a sample composition written where its phase belongs.
+COMPOSITION_LABEL = re.compile(r"(?i)\d\s*(?:%|at\.?\s*(?:pct|%)|wt\.?|mol\.?\s*%|pct)|^\s*[A-Z][a-z]?\s*-\s*\d")
+TRANSITION_CODES = ("TRANSITION_TEMPERATURE", "INVARIANT_TEMPERATURE")
 COMPOSITION_BASES = ("mole_fraction", "atomic_percent", "mass_percent", "formula")
 UNIT_BASES = ("per mole of atoms", "per mole of formula unit", "not stated")
 TRANSITION_KINDS = ("eutectic", "peritectic", "monotectic", "syntectic", "eutectoid", "peritectoid", "monotectoid",
@@ -108,7 +117,7 @@ def difference_problems(d, q):
     if d.get("kind") not in KINDS:
         out.append(f"difference kind must be one of {', '.join(KINDS)}")
     if d.get("kind") == "figure_reading":
-        out.append("numbers are not read off figures here")
+        out.append("a value read off a figure carries the figure field, not a difference")
     if not str(d.get("why", "")).strip():
         out.append("difference without a reason")
     if d.get("kind") in ("unit_conversion", "derivation") and not str(d.get("method", "")).strip():
@@ -155,7 +164,10 @@ def row_problems(r, rec, paper, carried=None):
     if r.get("value_type") == "measured" and str(r.get("source", "")).strip().lower() != "this work":
         out.append("measured means this work; use cited for another work's value")
     q, value = squash(r.get("quote")), str(r.get("value", ""))
-    figure = value == "figure only"
+    read = "figure" in r
+    if read:
+        out += figure_problems(r)
+    figure = value == "figure only" or read   # a quote of a figure is its caption, which does not print the value
     if r.get("quote_unusable"):
         if not str(r.get("value_printed", "")).strip():
             out.append("quote_unusable without value_printed from the page image")
@@ -185,9 +197,71 @@ def row_problems(r, rec, paper, carried=None):
             out.append("the words of value are not in the quote; copy the paper's own words")
     if not figure and r.get("value_type") in ("measured", "calculated", "cited") and not str(r.get("value_printed", "")).strip():
         out.append("value_printed (from the page image) is empty")
-    out += printed_problems(r, paper, pg, carried)
+    if not read:
+        out += printed_problems(r, paper, pg, carried)
     out += state_problems(r, paper, pg, where)
     return out, tier
+
+
+def digitised(cal):
+    """The value a digitised reading gives: the pixel on the row's axis, through the two calibration ticks of that
+    axis, linear or logarithmic. None when the calibration is not complete."""
+    try:
+        axis = cal.get("axis", "y")
+        ticks = cal[f"{axis}_axis"]
+        (p1, v1), (p2, v2) = ticks
+        px = cal["pixel"][0 if axis == "x" else 1]
+        log = bool(cal.get(f"log_{axis}"))
+        if log:
+            if v1 <= 0 or v2 <= 0:
+                return None
+            v1, v2 = math.log10(v1), math.log10(v2)
+        v = v1 + (px - p1) * (v2 - v1) / (p2 - p1)
+        return 10 ** v if log else v
+    except (KeyError, TypeError, ValueError, ZeroDivisionError, IndexError, AttributeError):
+        return None
+
+
+def decimals(s):
+    m = re.search(r"\.(\d+)", s)
+    return len(m.group(1)) if m else 0
+
+
+def figure_problems(r):
+    f = r.get("figure")
+    if not isinstance(f, dict):
+        return ["figure must be an object: figure, at, how, reading_uncertainty (and calibration when digitised)"]
+    out = []
+    name = str(f.get("figure", "")).strip()
+    if not re.match(r"(?i)fig", name):
+        out.append("figure.figure names the figure as printed (Fig. 6, Fig. 2b)")
+    elif "fig" not in str(r.get("location", "")).lower() or not all(
+            n in str(r.get("location", "")) for n in numbers(name)):
+        out.append(f"location must name {name}")
+    if not str(f.get("at", "")).strip():
+        out.append("figure.at gives where on the other axis the value was read, with its unit (T = 450 K)")
+    u = f.get("reading_uncertainty")
+    if not isinstance(u, (int, float)) or isinstance(u, bool) or u <= 0:
+        out.append("figure.reading_uncertainty is a positive number in the row's unit")
+    if f.get("how") not in FIGURE_HOW:
+        out.append(f"figure.how is one of {', '.join(FIGURE_HOW)}")
+    if r.get("value_type") not in FIGURE_TYPES:
+        out.append("a figure is read for measured data (this work) or cited data (another work, named in source); "
+                   "a calculated curve is not read")
+    value = str(r.get("value", "")).replace("\u2212", "-")
+    try:
+        v = float(value)
+    except ValueError:
+        return out + ["value of a figure reading is one number"]
+    if f.get("how") == "digitised":
+        cal = f.get("calibration")
+        got = digitised(cal) if isinstance(cal, dict) else None
+        if got is None:
+            out.append("a digitised reading keeps its calibration: x_axis and y_axis as two [pixel, value] ticks "
+                       "each, pixel [x, y], axis (x or y), and page, zoom, clip of the image")
+        elif abs(round(got, decimals(value)) - v) > 0.51 * 10 ** -decimals(value):
+            out.append(f"value {value} is not what the calibration gives ({got:.6g}); redo the reading")
+    return out
 
 
 def _composition_problems(c, where):
@@ -217,6 +291,11 @@ def state_problems(r, paper, pg, q):
     if not isinstance(st, dict):
         return out + ["state must be an object"]
     out += [f"unknown state field {k}" for k in st if k not in STATE_KEYS]
+    nob = st.get("phases_not_observed")
+    if nob is not None and not (isinstance(nob, list) and nob and all(isinstance(x, str) and x.strip() for x in nob)):
+        out.append("state.phases_not_observed is a list of the phases looked for and not found, as printed")
+    if "figure" in r:   # numbers of the state were read off the figure too
+        q = q + " " + str((r.get("figure") or {}).get("at", "") if isinstance(r.get("figure"), dict) else "")
     page = DECIMAL_COLON.sub(r"\1.\2", squash(paper["pages"][pg - 1])) if pg and 1 <= pg <= len(paper["pages"]) else ""
     for k in ("temperature_printed", "pressure_printed"):
         v = st.get(k)
@@ -259,6 +338,46 @@ def state_warnings(r):
     return []
 
 
+def phase_warnings(rows, paper, base):
+    """Phases that do not look like the phases of the state: a sample composition in their place, a transition that
+    names one phase, the system's elements named as the phases of a transition, and a word of a phase label that
+    the paper prints nowhere."""
+    text = paper["raw"].lower()
+    scan = len(text) < 200 * len(paper["pages"])   # little or no text layer: a word cannot be looked up
+    comp, single, elements, unprinted = [], [], [], {}
+    for r in rows:
+        phases = [str(p) for p in (r.get("phases") or []) if str(p).strip()]
+        if any(COMPOSITION_LABEL.search(p) for p in phases):
+            comp.append(r.get("row"))
+        els = sorted({e.strip().upper() for e in str(r.get("system", "")).split("-") if e.strip()})
+        if r.get("property_code") in TRANSITION_CODES and len(els) >= 2 and r.get("value_type") != "method_detail":
+            if len(phases) == 1 and "states not printed" not in str(r.get("note", "")).lower():
+                single.append(r.get("row"))
+            elif sorted(p.strip().upper() for p in phases) == els:
+                elements.append(r.get("row"))
+        for p in phases if not scan else []:
+            for w in re.findall(r"[A-Za-z]{4,}", p):
+                if w.lower()[:6] not in text:
+                    unprinted.setdefault(w, []).append(r.get("row"))
+    out = []
+
+    def shown(rs):
+        return " ".join(map(str, rs[:12])) + (f" and {len(rs) - 12} more" if len(rs) > 12 else "")
+
+    if comp:
+        out.append(f"phases holds a sample composition, not a phase; name the phase and put the composition in "
+                   f"state.composition (rows {shown(comp)})")
+    if single:
+        out.append(f"a transition names one phase; name the phases taking part, both states of a magnetic or "
+                   f"structural transition of one substance, or 'states not printed' in note (rows {shown(single)})")
+    if elements:
+        out.append(f"a transition names the system's elements as its phases (rows {shown(elements)})")
+    for w, rs in sorted(unprinted.items()):
+        out.append(f"phase word {w!r} is printed nowhere in the paper; a phase is named as the paper names it "
+                   f"(rows {shown(rs)})")
+    return [f"WARN  {base}: {o}" for o in out]
+
+
 def label_problems(label, paper, pg):
     if pg is None or not 1 <= pg <= len(paper["pages"]):
         return []
@@ -290,7 +409,7 @@ def printed_problems(r, paper, pg, carried=None):
     vp = str(r.get("value_printed", ""))
     if PLUS_MINUS.search(vp) and re.search(r"\d", PLUS_MINUS.split(vp, 1)[1]):
         out.append("value_printed holds an uncertainty; put it in uncertainty_printed")
-    if pg is None or not 1 <= pg <= len(paper["pages"]) or r.get("value") == "figure only":
+    if pg is None or not 1 <= pg <= len(paper["pages"]) or r.get("value") == "figure only" or "figure" in r:
         return out
     page = DECIMAL_COLON.sub(r"\1.\2", squash(paper["pages"][pg - 1]))
     if len(page) < 200:  # a scan: nothing to test against, the row rests on the image
@@ -538,6 +657,7 @@ def main(argv=None, folder=None, papers=None):
         if rows:
             warns += coverage(rows, paper, path.name)
             warns += flat_exponents(rows, path.name)
+            warns += phase_warnings(rows, paper, path.name)
             warns += unviewed_pages(rows, path.name)
     print("\n".join(warns))
     if misprints:

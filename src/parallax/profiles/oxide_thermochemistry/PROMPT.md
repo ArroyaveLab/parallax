@@ -157,8 +157,9 @@ convert, average, round or summarize.
     and reference number. `cited` is for a number the paper takes over unchanged.
 54. **A value the authors assume** (an adsorption enthalpy of -80 kJ/mol taken for the calculation) is `method_detail`, with
     "assumed" in `note`.
-55. **Numbers printed inside a figure that the text layer does not carry** are not extracted. The figure gets its one
-    `figure only` row (rule 16 yields to this when no quote can be copied).
+55. **A number printed inside a figure as a text label** (Θ = 435 K beside a curve) is a row when the text says the values
+    are given in the figure: read it on the page image, leave `quote` empty and say why in `quote_unusable`. Points and
+    curves are read as "Figures" under What to extract says.
 56. **A thousands comma in a number (-1,971.0)** stays as printed in `value` and `value_printed`.
 57. **Sample codes that name samples of different bulk composition** (coffinite-F, coffinite-G) go in brackets after the
     formula in `phases`, as a mineral name does in rule 14: `USiO4 (coffinite-G)`. This replaces the code-in-`note` wording of
@@ -250,8 +251,8 @@ convert, average, round or summarize.
     `uncertainty_meaning` takes the paper's word briefly ("estimated" where the paper says estimated). It covers only the quantity
     it is stated for: a melting-point uncertainty does not go on a heating limit ("not detected up to 2992 K") or a set test
     temperature.
-93. **Numbers in figure panel labels** (Sample heated to 2808 K) that the text layer does not carry are not rows (rule 55), also
-    when the same number is printed in the prose; the prose place gets the row.
+93. **Numbers in figure panel labels** (Sample heated to 2808 K) that are also printed in the prose get their row at the
+    prose place only.
 94. **Background numbers in the Introduction** take `cited`, with that source, when a citation stands at that place ([1], [2,3]);
     without one they are `other`, and `note` says no source is given.
 95. **Counts and marker-only cells.** A count of tests or runs in prose ("carried out two times") is `method_detail` (rule 13),
@@ -758,8 +759,28 @@ Everything the paper reports:
 - the samples (synthesis, characterization, purity) and the method (calorimeter, solvent, calibration, number of drops,
   thermochemical cycle and the auxiliary values it uses, with where those auxiliary values come from).
 
-A result shown only in a figure gets one row with value `figure only`, saying what the figure shows. **Never read numbers off
-a figure.** A number printed inside a figure as text may be used if it is in the PDF text.
+**Figures.** A value shown in a figure that the paper prints nowhere else (not in the text, a table or a label) is read
+off the figure, one row per value: every data marker, and a measured curve at each labelled tick of its other axis within
+the curve's range and at each peak, step or kink. View the figure with `reader_page_image` and grid at a zoom where the
+axes and points are clear, then call `reader_digitise` with two labelled ticks of each axis ([pixel, tick value]) and the
+points ([x pixel, y pixel]); `pixel_uncertainty` is how many pixels you may be off (5, the default, for a marker; more for a
+thick line or crowded points). The row: `value` the number it gives, `value_printed` empty, `quote` the figure caption copied
+from the text (on a scan, `quote_unusable`), `location` "p.7, Fig. 6, <the series as the legend names it>", and `figure`
+the `figure_for_y` it returns (`figure_for_x` when the value is on the x axis), with `figure.figure` the figure as printed
+(Fig. 6, Fig. 2b) and `figure.at` where on the other axis it was read, with its unit (T = 450 K). A temperature or
+composition read off the other axis goes in `state` as read. `value_type` is `measured` for this work's data and `cited`
+for another work's data, with that work in `source` as the legend or caption cites it; a cited value is later taken from
+that work's own paper, never from this figure. A calculated curve (a model, a fit, an assessed line) is not read. A value
+printed elsewhere is not read again; its printed place has the row (rule 16). A figure with nothing to read (a schematic,
+a micrograph) gets one row with value `figure only`, saying what it shows (rule 86).
+
+**Phases of a state.** `phases` names only the phases the value was observed or measured in, as the paper names them. A
+sample composition is not a phase: "Fe-0.95 at. pct Mn" goes in `state.composition`, and `phases` holds the phase the
+paper names for that sample (α, bcc), or the sample as rule 14 names it when the paper names no phase. A transition names
+every phase taking part, the state before and after for a magnetic or structural transition of one substance ("Mn3Ga
+(ferromagnetic)", "Mn3Ga (paramagnetic)"). Never add a phase from knowledge of the system. A phase the paper says was
+looked for and not found in that state (no hexagonal phase after annealing at 723 K) goes in `state.phases_not_observed`,
+as printed, in every row of that state.
 
 A thermochemical cycle printed as a table gives one row per printed reaction enthalpy, with the reaction in `conditions`.
 An auxiliary value the authors take from another work is `cited`, with that work in `source` as printed.
@@ -787,6 +808,10 @@ An auxiliary value the authors take from another work is `cited`, with that work
 - `difference`, only if `value` is not what is printed: `{"printed": "...", "kind": "unit_conversion, derivation or misprint_corrected", "why": "...", "method": "<how to redo it>"}`.
 - `quote_unusable`, only where the PDF text does not hold the number (a scan, or a table without a text layer): the reason
   in words, saying what the text shows instead. Then `value_printed` must hold the value from the page image.
+- `figure`, only for a value read off a figure ("Figures" above): `{"figure": "Fig. 6", "at": "T = 450 K", "how":
+  "digitised", "reading_uncertainty": 0.8, "calibration": {...}}`, as `reader_digitise` returns it. `reader_check` redoes
+  the value from the calibration.
+- `state.phases_not_observed`, only where the paper says a phase was looked for and not found: `["hexagonal phase"]`.
 - Your own words (quantity, note, resolution, what) are plain ASCII English.
 
 ## One misprint (misprints.jsonl, one per line)

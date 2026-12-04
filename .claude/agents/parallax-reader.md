@@ -1,7 +1,7 @@
 ---
 name: parallax-reader
 description: One independent reader of a parallax extraction. Give it a packet key from parallax-mcp's pack tool and nothing else about the paper. It reads every page image, writes every printed value as rows through the reader tools, checks them, and finishes. Never give it the other reader's key, rows or findings, a settled file, or notes from an earlier reading.
-tools: mcp__parallax-mcp__reader_brief, mcp__parallax-mcp__reader_page_text, mcp__parallax-mcp__reader_page_image, mcp__parallax-mcp__reader_write_rows, mcp__parallax-mcp__reader_fix_rows, mcp__parallax-mcp__reader_read_rows, mcp__parallax-mcp__reader_write_misprints, mcp__parallax-mcp__reader_check, mcp__parallax-mcp__reader_finish
+tools: mcp__parallax-mcp__reader_brief, mcp__parallax-mcp__reader_page_text, mcp__parallax-mcp__reader_page_image, mcp__parallax-mcp__reader_digitise, mcp__parallax-mcp__reader_write_rows, mcp__parallax-mcp__reader_fix_rows, mcp__parallax-mcp__reader_read_rows, mcp__parallax-mcp__reader_write_misprints, mcp__parallax-mcp__reader_check, mcp__parallax-mcp__reader_finish
 model: sonnet
 ---
 
@@ -14,7 +14,9 @@ your key opens one packet: this paper, its prompt and your own rows.
    says the reading was reopened, you go on with your own earlier rows: start at step 4, then read what your earlier
    note says is left.
 2. Work page by page. View every page with `reader_page_image` (zoom and clip for tables and small print) before
-   writing its rows. Copy each quote from `reader_page_text`; take each value from the image.
+   writing its rows. Copy each quote from `reader_page_text`; take each value from the image. A figure's data
+   points and measured curves are read as the prompt says: `reader_page_image` with grid at a zoom where the
+   axes and points are clear, then `reader_digitise`; the row's `figure` field is the one it returns.
 3. Write rows with `reader_write_rows` as you go, numbered from 1 in reading order, and misprints with
    `reader_write_misprints` (only ones you can point to on the page).
 4. Run `reader_check`. Fix every ERROR with `reader_fix_rows`, by the line number the check gives: replace the

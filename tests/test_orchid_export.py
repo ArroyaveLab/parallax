@@ -95,6 +95,54 @@ def test_a_transition_temperature_needs_its_phases_and_carries_the_reaction():
     assert one.skipped[0]["reasons"][0]["code"] == "reaction_phases"
 
 
+def alloy(**kw):
+    base = row(system="Fe-Mn", property_code="TRANSITION_TEMPERATURE", topic="phase_boundary", unit="K",
+               value="1030.4", value_printed="1030.4", uncertainty_printed="", phases=["alpha", "gamma"],
+               location="p.6, Table III", quote="1030.4",
+               state={"composition": {"basis": "atomic_percent", "values": {"Mn": 0.95},
+                                      "printed": "Fe-0.95 at. pct Mn"},
+                      "reaction": {"printed": "alpha to gamma", "type": "polymorphic"}})
+    return base | kw
+
+
+def test_the_unprinted_element_of_a_binary_is_the_balance():
+    rep = ox.export_rows([alloy()], WHO)
+    rec = rep.records[0]
+    assert rec["system"] == "FE-MN"
+    assert rec["state"]["overall_composition"] == {"MN": pytest.approx(0.0095), "FE": pytest.approx(0.9905)}
+    assert any("FE is the balance" in w["text"] for w in rep.warnings)
+
+
+def test_an_element_printed_as_zero_is_not_in_the_state():
+    r = alloy(state={"composition": {"basis": "atomic_percent", "values": {"Mn": 28.4, "Co": 0},
+                                     "printed": "28.4 %at. Mn, 0.0 %at. Co"},
+                     "reaction": {"printed": "Neel", "type": "magnetic"}})
+    rec = ox.export_rows([r], WHO).records[0]
+    assert rec["system"] == "FE-MN" and set(rec["state"]["overall_composition"]) == {"FE", "MN"}
+
+
+def test_no_balance_when_two_elements_are_unprinted():
+    r = alloy(system="Fe-Mn-Co")
+    rec = ox.export_rows([r], WHO).records[0]
+    assert rec["state"]["overall_composition"] == {"MN": pytest.approx(0.0095)}
+
+
+def test_elements_named_as_phases_of_a_transition_are_a_gap():
+    rep = ox.export_rows([alloy(phases=["Fe", "Mn"])], WHO)
+    assert rep.skipped[0]["reasons"][0]["code"] == "phases_are_elements"
+
+
+def test_a_value_printed_twice_is_one_record_and_the_table_row_is_kept():
+    text = alloy(row=1, location="p.5, Sec. III")
+    table = alloy(row=2, location="p.6, Table III")
+    other = alloy(row=3, value="1148", value_printed="1148")
+    rep = ox.export_rows([text, table, other], WHO)
+    assert [r["value"] for r in rep.records] == [1030.4, 1148.0]
+    assert rep.records[0]["provenance"]["table"] == "III"
+    assert [(s["row"], s["reasons"][0]["code"]) for s in rep.skipped] == [(1, "same_datum")]
+    assert "row 2" in rep.skipped[0]["reasons"][0]["text"]
+
+
 def test_rows_without_a_property_code_are_counted_and_not_listed():
     rep = ox.export_rows([row(property_code=None), row(property_code="NONE"), row()], WHO)
     s = rep.summary()
@@ -144,10 +192,13 @@ def test_orchid_validator_accepts_the_records(tmp_path):
     rep = ox.export_rows([row(), inv], WHO)
     assert len(rep.records) == 2, rep.skipped
     out = ox.write(rep, tmp_path / "contributions" / "data", "test-b")
-    res = subprocess.run([sys.executable, str(TOOL), "validate", out["records"], "--data", str(ORCHID_DATA)],
+    # --data is the folder holding contributions/data: pointed at the orchid-data checkout itself, the validator
+    # converts nothing and reports 0 errors for any file
+    res = subprocess.run([sys.executable, str(TOOL), "validate", out["records"], "--data", str(tmp_path),
+                          "--release-data", str(ORCHID_DATA)],
                          capture_output=True, text=True, encoding="utf-8", timeout=300)
     assert res.returncode == 0, res.stdout + res.stderr
-    assert "0 error(s)" in res.stdout
+    assert "0 error(s)" in res.stdout and "2 contributed value(s) converted" in res.stdout, res.stdout
     report = tmp_path / "contributions" / "data" / "test-b_report.json"
     assert json.loads(report.read_text(encoding="utf-8"))["exported"] == 2
 
@@ -174,3 +225,218 @@ def test_the_tool_exports_a_filed_paper(project, tmp_path):
     assert rec["system"] == "O-P-SC" and rec["unit"] == "kJ/mol-atom"
     assert rec["value"] == pytest.approx(-209.8 / 6, abs=1e-6) and rec["provenance"]["page"] == "212"
     assert rec["state"]["temperature_K"] == 975.0
+
+
+@pytest.mark.parametrize("printed, kj, amount, per_kelvin", [
+    ("kJ mol^-1", 1.0, "mol", False), ("J mol^-1", 1e-3, "mol", False), ("kJ/mol", 1.0, "mol", False),
+    ("kcal/mole", 4.184, "mol", False), ("kJ/g-atom", 1.0, "atom", False), ("kJ/mol of atoms", 1.0, "atom", False),
+    ("eV/atom", ox.EV_KJ_PER_MOL, "atom", False), ("kJ/mol f.u.", 1.0, "fu", False),
+    ("J mol-1 K-1", 1e-3, "mol", True), ("J/(mol K)", 1e-3, "mol", True), ("J/K mol", 1e-3, "mol", True),
+    ("cal/deg. mol.", 4.184e-3, "mol", True), ("cal/mol. deg.", 4.184e-3, "mol", True),
+    ("J/g-atom K", 1e-3, "atom", True), ("Jmol-1K-1", 1e-3, "mol", True),
+])
+def test_printed_energy_and_entropy_units(printed, kj, amount, per_kelvin):
+    eu = ox.parse_energy_unit(printed)
+    assert eu is not None, printed
+    assert eu.kj == pytest.approx(kj) and eu.amount == amount and eu.per_kelvin == per_kelvin
+
+
+@pytest.mark.parametrize("printed", ["mV s mol^-1 x 10^-6", "eV", "eV/mol", "kJ", "kJ/mol/mol", "furlongs/mol"])
+def test_what_is_not_an_energy_unit(printed):
+    assert ox.parse_energy_unit(printed) is None
+
+
+def test_an_entropy_unit_is_refused_for_an_enthalpy():
+    rep = ox.export_rows([row(unit="J/mol K")], WHO)
+    assert rep.skipped[0]["reasons"][0]["code"] == "unit_unrecognised"
+
+
+def test_a_partial_enthalpy_in_kj_per_mole():
+    st = {"temperature_printed": "1705 K", "reference_state": {"Fe": "liquid", "Mn": "liquid"},
+          "composition": {"basis": "mole_fraction", "values": {"Mn": 0.2, "Fe": 0.8}}}
+    r = alloy(property_code="PARTIAL_ENTHALPY", value="-3.5", value_printed="-3.5", unit="kJ mol^-1",
+              phases=["liquid Fe-Mn"], state=st)
+    rec = ox.export_rows([r], WHO).records[0]
+    assert rec["value"] == -3.5 and rec["unit"] == "kJ/mol"
+    assert rec["state"]["reference_state"] == {"FE": {"phase": "LIQUID"}, "MN": {"phase": "LIQUID"}}
+
+
+def test_the_celsius_sign_as_one_character():
+    assert ox.parse_temperature("650 \u2103") == pytest.approx(923.15)
+    r = alloy(value="650", value_printed="650", unit="\u2103")
+    assert ox.export_rows([r], WHO).records[0]["value"] == pytest.approx(923.15)
+
+
+def test_a_pure_element_needs_no_stated_basis():
+    st = {"temperature_printed": "1409 K", "unit_basis": "not stated", "reference_state": {"Fe": "bcc"}}
+    r = row(system="Fe", property_code="HM_FORM", phases=["Fe"], unit="J mol^-1", value="13800",
+            value_printed="13800", uncertainty_printed="", state=st)
+    rec = ox.export_rows([r], WHO).records[0]
+    assert rec["value"] == pytest.approx(13.8)
+    alloy_row = {**r, "system": "Fe-Mn", "phases": ["liquid Fe-Mn"],
+                 "state": {**st, "reference_state": {"Fe": "liquid", "Mn": "liquid"},
+                           "composition": {"basis": "mole_fraction", "values": {"Fe": 0.5, "Mn": 0.5}}}}
+    assert ox.export_rows([alloy_row], WHO).skipped[0]["reasons"][0]["code"] == "unit_basis_unstated"
+
+
+def test_a_thousands_comma_only_in_a_paper_that_prints_decimal_points():
+    st = {"temperature_printed": "298 K", "unit_basis": "per mole of atoms",
+          "reference_state": {"C": "graphite", "Ta": "bcc"}}
+    big = row(row=2, value="-1,971", value_printed="-1,971", unit="J/mol", state=st, uncertainty_printed="")
+    rep = ox.export_rows([row(), big], WHO)   # row() prints 27.1, so this paper uses a decimal point
+    assert [r["value"] for r in rep.records][1] == pytest.approx(-1.971)
+    alone = ox.export_rows([big], WHO)
+    assert alone.skipped[0]["reasons"][0]["code"] == "value_not_a_number"
+    assert "decimal or a thousands comma" in alone.skipped[0]["reasons"][0]["text"]
+    with pytest.raises(ox.Gap):
+        ox.parse_value("2,5", True)
+
+
+def test_a_composition_written_as_the_phase_is_a_gap():
+    for label in ("Fe-0.95 at. pct Mn", "28.4 %at. Mn", "Fe-30 wt.% Ga"):
+        rep = ox.export_rows([alloy(phases=[label, "gamma"])], WHO)
+        assert rep.skipped[0]["reasons"][0]["code"] == "phase_is_a_composition", label
+    assert ox.export_rows([alloy(phases=["\u03b3-Fe0.70Mn0.30", "alpha"])], WHO).records
+
+
+def test_a_transition_of_one_substance_names_both_states():
+    r = alloy(phases=["Mn3Ga"], system="Mn-Ga", state={"reaction": {"printed": "Curie", "type": "magnetic"}})
+    rep = ox.export_rows([r], WHO)
+    assert rep.skipped[0]["reasons"][0]["code"] == "reaction_phases"
+    both = {**r, "phases": ["Mn3Ga (ferromagnetic)", "Mn3Ga (paramagnetic)"]}
+    assert ox.export_rows([both], WHO).records
+
+
+def fake_registry(root):
+    d = root / "phases" / "systems"
+    d.mkdir(parents=True)
+
+    def model(name, comp=None):
+        return {"phase_name": name, "stoichiometric": comp is not None, "composition": comp}
+
+    phases = [{"models": [model("BCC_A2")]}, {"models": [model("FCC_A1"), model("A1_FCC")]},
+              {"models": [model("LIQUID")]}, {"models": [model("FE3GA", {"FE": 3, "GA": 1})]},
+              {"models": [model("FEGA3", {"FE": 1, "GA": 3})]}]
+    (d / "FE-GA.json").write_text(json.dumps({"system": "FE-GA", "phases": phases}), encoding="utf-8")
+    return root
+
+
+def test_phase_labels_get_the_model_phase_orchid_would_give(tmp_path):
+    reg = ox.PhaseRegistry(fake_registry(tmp_path), {"fe-ga": {"\u03b1": {"model_phase": "BCC_A2", "by": "Reviewer"},
+                                                               "\u03b2": "SIGMA"}})
+
+    def m(label):
+        return reg.map("FE-GA", label)
+
+    assert m("bcc") == "BCC_A2" and m("(fcc)") == "FCC_A1" and m("A1_FCC") == "A1_FCC" and m("fcc_a1") == "FCC_A1"
+    assert m("liquid Fe-Ga") == "LIQUID" and m("L") == "LIQUID" and m("liquidus") is None
+    assert m("Fe3Ga") == "FE3GA" and m("FeGa3") == "FEGA3" and m("Fe2Ga") is None
+    assert m("\u03b1") == "BCC_A2"            # the user's decision
+    assert m("\u03b2") is None                # a decision naming no phase of the registry maps nothing
+    assert m("\u03b3") is None
+    assert reg.map("GA-MN", "bcc") is None and reg.system("GA-MN") is None
+
+
+def test_the_export_maps_phases_and_counts_what_is_left(tmp_path):
+    reg = ox.PhaseRegistry(fake_registry(tmp_path))
+    r = alloy(system="Fe-Ga", phases=["bcc", "\u03b3"],
+              state={"composition": {"basis": "atomic_percent", "values": {"Ga": 10}, "printed": "Fe-10 Ga"},
+                     "reaction": {"printed": "bcc to gamma", "type": "polymorphic"}})
+    rep = ox.export_rows([r, alloy(system="Mn-Ga", row=2, phases=["\u03b2", "\u03b3"], state={
+        "composition": {"basis": "atomic_percent", "values": {"Ga": 30}, "printed": "Mn-30 Ga"}})], WHO, reg)
+    assert rep.records[0]["state"]["phases"] == [{"label": "bcc", "model_phase": "BCC_A2"}, {"label": "\u03b3"}]
+    s = rep.summary()
+    assert s["phase_labels_mapped"] == "1 of 4" and s["unmapped_phase_labels"] == {"FE-GA": {"\u03b3": 1}}
+    assert s["systems_without_registry"] == ["GA-MN"]
+
+
+def test_a_figure_value_is_held_apart_and_a_cited_one_goes_to_its_source(tmp_path):
+    fig = {"figure": "Fig. 6", "at": "x = 0.25", "reading_uncertainty": 5, "how": "digitised"}
+    measured = alloy(figure=fig, value="1150", value_printed="")
+    cited = alloy(row=2, figure=fig, value="1160", value_printed="", value_type="cited", source="Smith 1990 [4]")
+    rep = ox.export_rows([measured, cited], WHO)
+    assert rep.records == [] and rep.summary()["figure_values_held"] == 1
+    assert rep.figure_values[0]["record"]["value"] == 1150.0 and rep.figure_values[0]["figure"] == fig
+    assert rep.skipped[0]["reasons"][0]["code"] == "figure_value_cited"
+    out = ox.write(rep, tmp_path, "t")
+    assert out["figure_values_held"] == 1
+    assert json.loads((tmp_path / "t_figure_values.jsonl").read_text(encoding="utf-8"))["row"] == 1
+    assert json.loads((tmp_path / "t.json").read_text(encoding="utf-8")) == {"records": []}
+
+
+def test_phases_looked_for_and_not_found_are_reported(tmp_path):
+    r = alloy(state={**alloy()["state"], "phases_not_observed": ["hexagonal phase"], "temperature_printed": "723 K"})
+    rep = ox.export_rows([r], WHO)
+    assert rep.records and "phases_not_observed" not in rep.records[0]["state"]
+    assert rep.not_observed[0]["phases_not_observed"] == ["hexagonal phase"]
+    ox.write(rep, tmp_path, "t")
+    report = json.loads((tmp_path / "t_report.json").read_text(encoding="utf-8"))
+    assert report["rows_with_phases_not_observed"] == 1 and report["phases_not_observed"][0]["row"] == 1
+
+
+def test_orchid_validator_accepts_mapped_phases(tmp_path):
+    if not TOOL.exists():
+        pytest.skip("no orchid-data checkout")
+    reg = ox.PhaseRegistry(ORCHID_DATA)
+    r = alloy(phases=["bcc", "fcc"], quote="1030.4")
+    rep = ox.export_rows([r], WHO, reg)
+    assert rep.records[0]["state"]["phases"] == [{"label": "bcc", "model_phase": "BCC_A2"},
+                                                 {"label": "fcc", "model_phase": "FCC_A1"}]
+    out = ox.write(rep, tmp_path / "contributions" / "data", "test-b")
+    res = subprocess.run([sys.executable, str(TOOL), "validate", out["records"], "--data", str(tmp_path),
+                          "--release-data", str(ORCHID_DATA)],
+                         capture_output=True, text=True, encoding="utf-8", timeout=300)
+    assert "0 error(s)" in res.stdout and "1 contributed value(s) converted" in res.stdout, res.stdout
+    wrong = {"label": "bcc", "model_phase": "NOT_A_PHASE"}
+    rec = {**rep.records[0], "state": {**rep.records[0]["state"], "phases": [wrong, {"label": "fcc"}]}}
+    (tmp_path / "contributions" / "data" / "test-b.json").write_text(json.dumps({"records": [rec]}), encoding="utf-8")
+    res = subprocess.run([sys.executable, str(TOOL), "validate", out["records"], "--data", str(tmp_path),
+                          "--release-data", str(ORCHID_DATA)],
+                         capture_output=True, text=True, encoding="utf-8", timeout=300)
+    assert "model_phase 'NOT_A_PHASE' is not a phase" in res.stdout, res.stdout
+
+
+def file_one(project, r):
+    from test_mcp import call
+    keys, _ = call("pack", paper="T001")
+    for k in (keys["key_A"], keys["key_B"]):
+        assert "error" not in call("reader_write_rows", key=k, rows=[r])[0]
+        assert call("reader_check", key=k)[0]["errors"] == 0
+        assert call("reader_finish", key=k, status="done")[0]["errors"] == 0
+    call("compare", paper="T001")
+    settled = project / "settled.jsonl"
+    settled.write_text(json.dumps(r) + "\n", encoding="utf-8")
+    assert call("file_paper", paper="T001", output=str(settled), by="Opus")[0]["stage"] == "concluded"
+
+
+def test_phase_labels_and_the_users_mapping_through_the_tools(project, tmp_path):
+    from test_mcp import call
+    from test_mcp import row as mrow
+    reg = tmp_path / "orchid"
+    (reg / "phases" / "systems").mkdir(parents=True)
+    comp = {"SC": 1, "P": 1, "O": 4}
+    phases = [{"models": [{"phase_name": n, "stoichiometric": True, "composition": comp}]}
+              for n in ("SCPO4_XENOTIME", "SCPO4_MONAZITE")] + [{"models": [{"phase_name": "LIQUID"}]}]
+    (reg / "phases" / "systems" / "O-P-SC.json").write_text(json.dumps({"phases": phases}), encoding="utf-8")
+    state = {"temperature_printed": "975 K", "unit_basis": "per mole of formula unit",
+             "reference_state": {"O": "gas", "P": "white phosphorus", "Sc": "hcp"}}
+    file_one(project, mrow(1, property_code="HM_FORM", state=state, location="p.1 (212), Sec. 3", doi="10.0000/test"))
+    out, _ = call("phase_labels", orchid_data=str(reg))
+    # two registry compounds share the formula, so the label is the user's to decide
+    assert out["unmapped"] == {"O-P-SC": {"labels": {"ScPO4": 1},
+                                          "registry_phases": ["LIQUID", "SCPO4_MONAZITE", "SCPO4_XENOTIME"]}}
+    bad, _ = call("map_phases", system="Sc-P-O", labels=["ScPO4"], model_phase="ZIRCON", by="Reviewer", words="x")
+    assert "not a phase of the O-P-SC TDB files" in bad["error"]
+    nobody, _ = call("map_phases", system="O-P-Sc", labels=["ScPO4"], model_phase="SCPO4_XENOTIME", by="", words="")
+    assert "who decided" in nobody["error"]
+    ok, _ = call("map_phases", system="O-P-Sc", labels=["ScPO4"], model_phase="scpo4_xenotime", by="Reviewer",
+                 words="ScPO4 here is xenotime")
+    assert ok["model_phase"] == "SCPO4_XENOTIME" and ok["labels_decided_in_system"] == 1
+    saved = json.loads(Path(ok["file"]).read_text(encoding="utf-8"))["O-P-SC"]["ScPO4"]
+    assert saved["by"] == "Reviewer" and saved["words"] == "ScPO4 here is xenotime"
+    # the checkout is kept, so the next calls need no orchid_data
+    assert call("phase_labels")[0]["mapped"] == {"O-P-SC": {"ScPO4": "SCPO4_XENOTIME"}}
+    exp, _ = call("export_orchid", contributor_name="Test Contributor", output_dir=str(tmp_path / "out"))
+    assert exp["phase_labels_mapped"] == "1 of 1" and "phase_mapping" not in exp
+    rec = json.loads((tmp_path / "out" / "parallax-orchid-b.json").read_text(encoding="utf-8"))["records"][0]
+    assert rec["state"]["phases"] == [{"label": "ScPO4", "model_phase": "SCPO4_XENOTIME"}]

@@ -27,6 +27,8 @@ abstract: >-
   Protocol, with sealed reader packets so the two readings stay independent. A third reader, the scout, lists every
   property of a material printed with a value without the prompt's categories; a person decides each candidate. Every
   row carries the thermodynamic state the page prints, and settled rows export to ORCHID contribution records.
+  Points of a figure are read with a pixel grid and kept with their calibration, and the phases of a state are
+  mapped to the model phases of ORCHID's phase registry.
 keywords:
   - data extraction
   - scientific literature
@@ -36,5 +38,5 @@ keywords:
   - Model Context Protocol
 license: MIT
 repository-code: "https://github.com/ArroyaveLab/parallax"
-version: "0.4.0"
-date-released: "2026-12-03"
+version: "0.5.0"
+date-released: "2026-12-04"

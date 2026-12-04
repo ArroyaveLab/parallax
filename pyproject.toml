@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "parallax"
-version = "0.4.0"
+version = "0.5.0"
 description = "Two independent readers and a reviewer for extracting measured values from papers, plus a scout that finds values nobody asked for, tracked to conclusion."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -43,3 +43,7 @@ extend-exclude = ["src/parallax/rows.py"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B"]
+
+[tool.ruff.lint.per-file-ignores]
+# The notebook points PARALLAX_CONFIG at its own folder before parallax is imported.
+"examples/*.ipynb" = ["E402"]

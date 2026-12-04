@@ -54,6 +54,23 @@ def set_location(path: Path) -> Path:
     return path
 
 
+def orchid_data(path: str | Path | None = None) -> Path | None:
+    """The orchid-data checkout whose phase registry maps phase labels: the path given (and kept for next time),
+    else ORCHID_DATA, else the one kept. None when there is none."""
+    if path:
+        p = Path(path).expanduser().resolve()
+        if not (p / "phases" / "systems").is_dir():
+            raise ConfigError(f"{p} is not an orchid-data checkout (no phases/systems)")
+        cp = config_path()
+        cp.parent.mkdir(parents=True, exist_ok=True)
+        cfg = load()
+        cfg["orchid_data"] = str(p)
+        cp.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
+        return p
+    found = os.environ.get("ORCHID_DATA") or load().get("orchid_data")
+    return Path(found) if found else None
+
+
 def require_location() -> Path:
     loc = location()
     if loc is None:

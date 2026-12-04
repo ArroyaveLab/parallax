@@ -11,6 +11,11 @@ Ported from the comparison scripts of the first two-reader workflow (the "statio
 station=True the CSV files it writes are byte for byte theirs. The one departure (2026-12-02, after the first
 parallax round): those scripts also flagged two identical labels that name no element (both empty, both "benzoic
 acid"), 136 of its 281 compound items on 19 papers. A label only one reader gave is still a difference to settle.
+
+A value read off a figure is never printed, so two readers' readings of one point differ in the last digits. Such
+rows (those with a `figure` field) are paired apart: same page and figure, read at one place on the other axis (within
+5 % of the figure's range there), the nearer value first when two series share that place; `agreed` when the two
+values lie within the sum of their reading uncertainties, `value_differs` when not.
 """
 from __future__ import annotations
 
@@ -25,10 +30,11 @@ from pathlib import Path
 NUMBER = re.compile(r"[-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?")
 SUBSCRIPTS = str.maketrans("₀₁₂₃₄₅₆₇₈₉", "0123456789")
 VALUE_COLUMNS = ["review", "pdf_page", "table", "compound_printed", "value_printed", "uncertainty_printed", "note"]
-QUOTE_COLUMNS = [*VALUE_COLUMNS, "quote", "quantity"]
+QUOTE_COLUMNS = [*VALUE_COLUMNS, "quote", "quantity", "figure", "figure_at", "reading_unc"]
 COMPARE_COLUMNS = ["status", "pdf_page", "value", "compound_A", "compound_B", "unc_A", "unc_B"]
 STATUSES = ("agreed", "unc_differs", "only_A", "only_B", "compound_differs", "value_differs")
 QUOTE_MATCH = 0.85
+FIGURE_NEAR = 0.05   # two readings of one point lie within this fraction of the figure's range on the other axis
 PLACE_MATCH = 0.86   # ranks a shared place just above a bare quote match
 NUMBER_WORDS = re.compile(r"\b(?:zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|half|"
                           r"hundred|thousand|million)\b", re.I)
@@ -129,7 +135,11 @@ def value_rows_from(records: list[dict], paper: str, note: str = "row") -> list[
         # A reader that keeps "-105.26 ± 2.48" in one cell would otherwise read as -105.262.
         printed = str(r.get("value_printed") or r.get("value", ""))
         parts = re.split(r"±|\+/-|\+-", printed, maxsplit=1)
+        fig = r.get("figure") if isinstance(r.get("figure"), dict) else {}
         rows.append({
+            "figure": figure_name(fig.get("figure", "")) if fig else "",
+            "figure_at": str(fig.get("at", "")) if fig else "",
+            "reading_unc": str(fig.get("reading_uncertainty", "")) if fig else "",
             "review": paper,
             "pdf_page": m.group(1) if m else "",
             "table": r.get("location", ""),
@@ -141,6 +151,70 @@ def value_rows_from(records: list[dict], paper: str, note: str = "row") -> list[
             "quantity": r.get("quantity", ""),
         })
     return rows
+
+
+def figure_name(s: str) -> str:
+    return re.sub(r"\s+|\.", "", str(s).lower()).replace("figure", "fig")
+
+
+def _num(s: str) -> float | None:
+    n = first_number(s)
+    try:
+        return float(n) if n else None
+    except ValueError:
+        return None
+
+
+def pair_figures(fa: list[dict], fb: list[dict]) -> tuple[list[tuple[dict, dict]], list[dict], list[dict]]:
+    """Pair the figure readings of two readers: one page and figure, one place on the other axis (the first number
+    of figure_at, against the figure's range), then the nearer value. Without a place, the nearer value within the
+    same fraction of the range pairs. Returns the pairs and the leftovers."""
+    cands = []
+    for key in {(r.get("pdf_page", ""), r.get("figure", "")) for r in fa + fb}:
+        ra = [r for r in fa if (r.get("pdf_page", ""), r.get("figure", "")) == key]
+        rb = [r for r in fb if (r.get("pdf_page", ""), r.get("figure", "")) == key]
+        xs = [x for x in (_num(r.get("figure_at", "")) for r in ra + rb) if x is not None]
+        vs = [v for v in (_num(r.get("value_printed", "")) for r in ra + rb) if v is not None]
+        rx = (max(xs) - min(xs)) if len(xs) > 1 and max(xs) > min(xs) else 1.0
+        rv = (max(vs) - min(vs)) if len(vs) > 1 and max(vs) > min(vs) else 1.0
+        for a in ra:
+            for b in rb:
+                xa, xb = _num(a.get("figure_at", "")), _num(b.get("figure_at", ""))
+                va, vb = _num(a.get("value_printed", "")), _num(b.get("value_printed", ""))
+                if va is None or vb is None:
+                    continue
+                dv = abs(va - vb) / rv
+                if xa is not None and xb is not None:
+                    dx = abs(xa - xb) / rx
+                elif xa is None and xb is None:
+                    dx = dv   # no place given: only the value can pair them
+                else:
+                    continue
+                if dx <= FIGURE_NEAR:
+                    cands.append(((dx, dv), id(a), id(b), a, b))
+    pairs, used = [], set()
+    for _, ia, ib, a, b in sorted(cands, key=lambda c: c[0]):
+        if ia not in used and ib not in used:
+            pairs.append((a, b))
+            used |= {ia, ib}
+    return pairs, [r for r in fa if id(r) not in used], [r for r in fb if id(r) not in used]
+
+
+def figure_lines(fa: list[dict], fb: list[dict]) -> list[Line]:
+    pairs, la, lb = pair_figures(fa, fb)
+    out = []
+    for a, b in pairs:
+        va, vb = _num(a["value_printed"]), _num(b["value_printed"])
+        ua, ub = _num(a.get("reading_unc", "")) or 0.0, _num(b.get("reading_unc", "")) or 0.0
+        status = "agreed" if abs(va - vb) <= ua + ub else "value_differs"
+        out.append(Line(status, a["pdf_page"], first_number(a["value_printed"]), a.get("compound_printed", ""),
+                        b.get("compound_printed", ""), a.get("reading_unc", ""), b.get("reading_unc", ""),
+                        first_number(b["value_printed"]) if status == "value_differs" else ""))
+    out += [Line("only_A", r["pdf_page"], first_number(r["value_printed"]), r.get("compound_printed", ""), "",
+                 r.get("reading_unc", ""), "") for r in la]
+    out += [Line("only_B", r["pdf_page"], first_number(r["value_printed"]), "", r.get("compound_printed", ""),
+                 "", r.get("reading_unc", "")) for r in lb]
+    return sorted(out, key=lambda x: (x.page.zfill(4), x.value))
 
 
 def write_values(rows: list[dict], out: Path, columns: list[str] | None = None) -> None:
@@ -213,7 +287,9 @@ def compare(a_rows: list[dict], b_rows: list[dict], station: bool = False) -> li
     """Comparison lines in the station's order: by page, then value, pairs matched by formula first. Unless station,
     rows left over on a page are then paired by quote (value_differs), so a qualifier or another dash in
     value_printed is one disagreement and not an only_A plus an only_B."""
-    ga, gb = _group(a_rows), _group(b_rows)
+    fa, fb = [r for r in a_rows if r.get("figure")], [r for r in b_rows if r.get("figure")]
+    ga = _group([r for r in a_rows if not r.get("figure")])
+    gb = _group([r for r in b_rows if not r.get("figure")])
     lines: list[Line] = []
     left: dict[int, tuple[str, dict]] = {}   # line index -> reader and row of each only_A / only_B line
     for k in sorted(set(ga) | set(gb), key=lambda k: (k[0].zfill(4), k[1])):
@@ -236,7 +312,7 @@ def compare(a_rows: list[dict], b_rows: list[dict], station: bool = False) -> li
                 left[len(lines)] = ("A", a) if a else ("B", b)
             lines.append(Line(status, *k, ca, cb, ua, ub))
     if station or not left:
-        return lines
+        return lines + figure_lines(fa, fb)
     side_a = [(n, r) for n, (who, r) in left.items() if who == "A"]
     side_b = [(n, r) for n, (who, r) in left.items() if who == "B"]
     drop = set()
@@ -245,7 +321,7 @@ def compare(a_rows: list[dict], b_rows: list[dict], station: bool = False) -> li
         la, lb = lines[na], lines[nb]
         lines[na] = Line("value_differs", la.page, la.value, la.compound_a, lb.compound_b, la.unc_a, lb.unc_b, lb.value)
         drop.add(nb)
-    return [x for n, x in enumerate(lines) if n not in drop]
+    return [x for n, x in enumerate(lines) if n not in drop] + figure_lines(fa, fb)
 
 
 LABEL_FIELDS = ["value_type", "topic", "system", "phases", "unit", "source", "uncertainty", "uncertainty_printed",
@@ -279,8 +355,12 @@ def pair_records(a: list[dict], b: list[dict]) -> tuple[list[tuple[dict, dict]],
             g[(vr["pdf_page"], first_number(vr["value_printed"]))].append(vr)
         return g
 
-    ga, gb = keyed(a), keyed(b)
-    pairs, oa, ob = [], [], []
+    figs_a = [value_rows_from([r], "")[0] | {"_raw": r} for r in a if r.get("figure")]
+    figs_b = [value_rows_from([r], "")[0] | {"_raw": r} for r in b if r.get("figure")]
+    found, la, lb = pair_figures(figs_a, figs_b)
+    ga, gb = keyed([r for r in a if not r.get("figure")]), keyed([r for r in b if not r.get("figure")])
+    pairs = [(x["_raw"], y["_raw"]) for x, y in found]
+    oa, ob = [(x["_raw"], x) for x in la], [(y["_raw"], y) for y in lb]
     for k in ga.keys() | gb.keys():
         found, ra, rb = pair_group(ga.get(k, []), gb.get(k, []))
         pairs += [(x["_raw"], y["_raw"]) for x, y in found]

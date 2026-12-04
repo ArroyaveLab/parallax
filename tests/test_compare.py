@@ -139,3 +139,31 @@ def test_a_quote_that_is_only_the_number_does_not_pair_across_places():
          q("4", "32.6", "32.6 ± 1. 3", table=text, uncertainty_printed="1.3"),
          q("4", "32.6", "", table=sel, uncertainty_printed="1.3")]
     assert [x.status for x in compare(a, b)] == ["agreed", "agreed", "agreed"]
+
+
+def fig_row(n, value, at, unc="0.8", page="p.1", figure="Fig. 2"):
+    return {"row": n, "location": f"{page}, {figure}, heating", "value": value, "value_printed": "",
+            "phases": ["ScPO4"], "quote": "Fig. 2. Heat capacity",
+            "figure": {"figure": figure, "at": at, "how": "digitised", "reading_uncertainty": float(unc)}}
+
+
+def test_figure_readings_agree_within_their_reading_uncertainties():
+    from parallax.compare import compare, value_rows_from
+    a = value_rows_from([fig_row(1, "15.0", "T = 500 K"), fig_row(2, "20.0", "T = 600 K"),
+                         fig_row(3, "40.0", "T = 900 K")], "P")
+    b = value_rows_from([fig_row(1, "15.6", "T = 501 K"), fig_row(2, "23.0", "T = 600 K", unc="0.5"),
+                         fig_row(3, "41.0", "T = 900 K", figure="Fig. 3")], "P")
+    lines = compare(a, b)
+    got = sorted((x.status, x.value, x.value_b) for x in lines)
+    assert ("agreed", "15.0", "") in got                    # 0.6 apart, within 0.8 + 0.8
+    assert ("value_differs", "20.0", "23.0") in got         # 3.0 apart, beyond 0.8 + 0.5
+    assert ("only_A", "40.0", "") in got and ("only_B", "41.0", "") in got   # another figure
+    assert len(lines) == 4
+
+
+def test_label_diff_pairs_figure_readings():
+    from parallax.compare import pair_records
+    a = [fig_row(1, "15.0", "T = 500 K")]
+    b = [fig_row(1, "15.4", "T = 500 K")]
+    pairs, oa, ob = pair_records(a, b)
+    assert len(pairs) == 1 and oa == [] and ob == []

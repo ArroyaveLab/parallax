@@ -48,6 +48,8 @@ You work only through the parallax reader tools, with the key you were given. Wh
 commands, use the tool instead:
 - `text/` and copying a quote: `reader_page_text` (copy quotes from it exactly)
 - rendering and viewing a page: `reader_page_image` (zoom and clip for small print)
+- reading points off a figure: `reader_page_image` with grid, then `reader_digitise` with two ticks of each axis and
+  the points in pixels of that image; its `figure_for_y` (or `figure_for_x`) goes into the row's `figure` field
 - writing `output/<file>.jsonl`: `reader_write_rows`; `misprints.jsonl`: `reader_write_misprints`
 - `python check_rows.py`: `reader_check`, until it reports 0 rows with errors
 - fixing the rows it names: `reader_fix_rows`, by line number (replace or delete); never resend the whole file
@@ -814,13 +816,20 @@ def page_text(pk: Packet, page: int) -> str:
         return doc[page - 1].get_text()
 
 
-def page_png(pk: Packet, page: int, zoom: float = 2.0, clip: list[float] | None = None) -> str:
-    """Base64 PNG of one page; clip is [x0, y0, x1, y1] as fractions of the page (0 to 1)."""
+def page_png(pk: Packet, page: int, zoom: float = 2.0, clip: list[float] | None = None, grid: bool = False) -> str:
+    """Base64 PNG of one page; clip is [x0, y0, x1, y1] as fractions of the page (0 to 1). With grid, a pixel ruler
+    of this image is drawn over it, for digitising."""
     if not 0.5 <= zoom <= 6:
         raise ProjectError("zoom must be between 0.5 and 6")
+    if clip is not None and not (len(clip) == 4 and 0 <= clip[0] < clip[2] <= 1 and 0 <= clip[1] < clip[3] <= 1):
+        raise ProjectError("clip is [x0, y0, x1, y1], fractions of the page with x0 < x1 and y0 < y1")
     with pymupdf.open(pk.pdf) as doc:
         if not 1 <= page <= doc.page_count:
             raise ProjectError(f"p.{page} does not exist, the PDF has {doc.page_count} pages")
+    if grid:
+        from .figures import grid_png
+        return base64.b64encode(grid_png(pk.pdf, page, zoom, clip)).decode()
+    with pymupdf.open(pk.pdf) as doc:
         pg = doc[page - 1]
         rect = None
         if clip:

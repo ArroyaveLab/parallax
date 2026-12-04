@@ -243,11 +243,34 @@ def reader_page_text(key: str, page: int) -> dict:
     return _call(lambda: {"page": page, "text": pj.page_text(_reader(key)[1], page)})
 
 
-def reader_page_image(key: str, page: int, zoom: float = 2.0, clip: list[float] | None = None) -> dict:
+def reader_page_image(key: str, page: int, zoom: float = 2.0, clip: list[float] | None = None,
+                      grid: bool = False) -> dict:
     """The image of one page. Values are read from here. zoom 0.5 to 6; clip [x0, y0, x1, y1] as fractions of the
-    page (0 to 1) shows part of it, e.g. [0, 0.5, 1, 1] for the lower half."""
-    return _call(lambda: {"page": page, "zoom": zoom, "clip": clip,
-                          IMAGE: pj.page_png(_reader(key)[1], page, zoom, clip)})
+    page (0 to 1) shows part of it, e.g. [0, 0.5, 1, 1] for the lower half. grid draws a pixel ruler of this very
+    image (a line every 50 pixels, numbered on the top and left edges), for reader_digitise."""
+    return _call(lambda: {"page": page, "zoom": zoom, "clip": clip, "grid": grid,
+                          IMAGE: pj.page_png(_reader(key)[1], page, zoom, clip, grid)})
+
+
+def reader_digitise(key: str, page: int, x_axis: list[list[float]], y_axis: list[list[float]],
+                    points: list[list[float]], zoom: float = 2.0, clip: list[float] | None = None,
+                    log_x: bool = False, log_y: bool = False, pixel_uncertainty: float = 5.0, figure: str = "",
+                    x_label: str = "", y_label: str = "") -> dict:
+    """Values of points read off a figure. On one image from reader_page_image with grid (same page, zoom and clip),
+    give two ticks of each axis as [pixel, value printed at the tick] (x_axis uses the x pixel, y_axis the y pixel)
+    and each point as [x pixel, y pixel]; log_x / log_y for a logarithmic axis; pixel_uncertainty how many pixels
+    you may be off (5, the default, for a marker read against the grid; more for a broad curve or a crowded plot).
+    Returns each point's x and y with reading uncertainties, and the figure field ready for a row: figure_for_y when
+    the row's value is the y."""
+    def run():
+        from parallax import figures
+        _reader(key)
+        try:
+            return {"figure": figure, "points": figures.digitise(page, zoom, clip, x_axis, y_axis, points, log_x,
+                                                                 log_y, pixel_uncertainty, figure, x_label, y_label)}
+        except ValueError as e:
+            raise pj.ProjectError(str(e)) from None
+    return _call(run)
 
 
 def reader_write_rows(key: str, rows: list[dict], mode: Literal["append", "replace"] = "append") -> dict:
@@ -650,33 +673,106 @@ def file_paper(paper: str, output: str, by: str) -> dict:
     return _call(run)
 
 
+def _registry(orchid_data: str = "", decisions: bool = True):
+    from parallax import orchid_export as ox
+    root = config.orchid_data(orchid_data or None)
+    p = _project()
+    return ox.PhaseRegistry(root, ox.load_decisions(_phase_map(p)) if decisions else None), root
+
+
+def _phase_map(p: pj.Extraction) -> Path:
+    return (p.project or p.root) / "phase_map.json"
+
+
+def _filed_rows(papers: list[str] | None = None) -> tuple[list[dict], list[str]]:
+    p = _project()
+    rows: list[dict] = []
+    done = []
+    for pp in p.ledger.papers.values():
+        if pp.filed is None or (papers and pp.id not in papers):
+            continue
+        path = Path(pp.filed)
+        if not path.exists():
+            raise pj.ProjectError(f"the filed rows of {pp.id} are gone: {path}")
+        rows += [json.loads(x) for x in path.read_text(encoding="utf-8").splitlines() if x.strip()]
+        done.append(pp.id)
+    if not done:
+        raise pj.ProjectError("no filed paper to export")
+    return rows, done
+
+
+def phase_labels(papers: list[str] | None = None, orchid_data: str = "") -> dict:
+    """The printed phase labels of the filed papers' exportable rows and the model phase each maps to in ORCHID's
+    phase registry: mapped (by a TDB name, a standard name, a liquid or a compound formula, or by the user's
+    decision in phase_map.json), unmapped with the registry phases to choose from, and the systems the registry does
+    not have. orchid_data is the orchid-data checkout (kept for next time; ORCHID_DATA also works)."""
+    def run():
+        from parallax import orchid_export as ox
+        reg, root = _registry(orchid_data)
+        if root is None:
+            raise pj.ProjectError("no orchid-data checkout: give orchid_data (the folder holding phases/systems)")
+        rows, done = _filed_rows(papers)
+        rep = ox.export_rows(rows, {"name": "-"}, reg)
+        mapped: dict[str, dict[str, str]] = {}
+        for rec in rep.records + [f["record"] for f in rep.figure_values]:
+            for ph in rec["state"]["phases"]:
+                if ph.get("model_phase"):
+                    mapped.setdefault(rec["system"], {})[ph["label"]] = ph["model_phase"]
+        return {"papers": done, "orchid_data": str(root), "mapped": mapped,
+                "unmapped": {s: {"labels": labels, "registry_phases": sorted(reg.system(s)["names"])}
+                             for s, labels in rep.unmapped.items()},
+                "systems_without_registry": sorted(rep.no_registry),
+                "decisions_file": str(_phase_map(_project()))}
+    return _call(run)
+
+
+def map_phases(system: str, labels: list[str], model_phase: str, by: str, words: str, orchid_data: str = "") -> dict:
+    """Record the user's decision that printed phase labels of a system name one model phase of ORCHID's phase
+    registry (the γ of Fe-Mn papers is FCC_A1). Only the user decides; words are the user's own words, quoted.
+    The model phase must be a phase of the system's TDB files in the registry. Kept in the project's phase_map.json
+    and used by export_orchid."""
+    def run():
+        from parallax import orchid_export as ox
+        reg, root = _registry(orchid_data, decisions=False)
+        sysname = "-".join(sorted(e.strip().upper() for e in system.split("-") if e.strip()))
+        names = (reg.system(sysname) or {}).get("names")
+        if not names:
+            raise pj.ProjectError(f"ORCHID's phase registry{' at ' + str(root) if root else ''} has no {sysname}")
+        if model_phase.upper() not in names:
+            raise pj.ProjectError(f"{model_phase} is not a phase of the {sysname} TDB files: "
+                                  f"{', '.join(sorted(names))}")
+        if not by.strip() or not words.strip():
+            raise pj.ProjectError("a mapping names who decided (by) and quotes their words")
+        if not labels or not all(str(x).strip() for x in labels):
+            raise pj.ProjectError("name the printed labels to map")
+        path = _phase_map(_project())
+        n = ox.record_decisions(path, sysname, labels, model_phase.upper(), by, words)
+        return {"system": sysname, "model_phase": model_phase.upper(), "labels": labels, "file": str(path),
+                "labels_decided_in_system": n}
+    return _call(run)
+
+
 def export_orchid(contributor_name: str, output_dir: str, papers: list[str] | None = None, orcid: str = "",
-                  github: str = "", affiliation: str = "") -> dict:
+                  github: str = "", affiliation: str = "", orchid_data: str = "") -> dict:
     """Convert the settled rows of filed papers (all filed papers of this extractor folder, or the ones named) into
     ORCHID contribution records of type B and write them to output_dir: <name>.json (for orchid_contrib.py validate),
     <name>_not_exported.jsonl (each row with the reasons ORCHID's state could not be made from it: no temperature,
     composition, reference state or unit basis printed, and so on) and <name>_report.json. Nothing is guessed; a gap
     is reported. Run ORCHID's own validator on the records before they go anywhere. The contributor is the person the
-    values are credited to."""
+    values are credited to. With an orchid-data checkout (orchid_data, kept for next time, or ORCHID_DATA) every
+    phase label gets its model phase where the registry or the user's phase_map.json gives one; values read off
+    figures are held in <name>_figure_values.jsonl, since ORCHID has no field for them yet."""
     def run():
         from parallax import orchid_export as ox
-        p = _project()
         optional = {"orcid": orcid, "github": github, "affiliation": affiliation}
         who = {"name": contributor_name, **{k: v for k, v in optional.items() if v}}
-        rows: list[dict] = []
-        done = []
-        for pp in p.ledger.papers.values():
-            if pp.filed is None or (papers and pp.id not in papers):
-                continue
-            path = Path(pp.filed)
-            if not path.exists():
-                raise pj.ProjectError(f"the filed rows of {pp.id} are gone: {path}")
-            rows += [json.loads(x) for x in path.read_text(encoding="utf-8").splitlines() if x.strip()]
-            done.append(pp.id)
-        if not done:
-            raise pj.ProjectError("no filed paper to export")
-        rep = ox.export_rows(rows, who)
-        return {"papers": done, **ox.write(rep, Path(output_dir), "parallax-orchid-b")}
+        rows, done = _filed_rows(papers)
+        reg, root = _registry(orchid_data)
+        rep = ox.export_rows(rows, who, reg if root else None)
+        out = {"papers": done, **ox.write(rep, Path(output_dir), "parallax-orchid-b")}
+        if root is None:
+            out["phase_mapping"] = "not done: no orchid-data checkout (give orchid_data)"
+        return out
     return _call(run)
 
 
@@ -688,14 +784,14 @@ def drop(paper: str, reason: str, by: str) -> dict:
     return _call(run)
 
 
-READER_TOOLS = [reader_brief, reader_page_text, reader_page_image, reader_write_rows, reader_fix_rows,
+READER_TOOLS = [reader_brief, reader_page_text, reader_page_image, reader_digitise, reader_write_rows, reader_fix_rows,
                 reader_read_rows,
                 reader_write_misprints, reader_check, reader_finish]
 PROJECT_TOOLS = [setup_location, list_projects, new_project, new_extractor, use_extractor, add_papers]
 REVIEWER_TOOLS = [status, add_paper, pack, pack_scout, filter_candidates, candidates, show_candidates,
                   decide_candidates, reopen_reading, compare, label_diff, items, show_item,
                   show_items, settle, settle_many, reopen, add_rule, amend_rule, rule_outcome,
-                  get_prompt, scoreboard, report, file_paper, export_orchid, drop]
+                  get_prompt, scoreboard, report, file_paper, phase_labels, map_phases, export_orchid, drop]
 TOOLS = READER_TOOLS + PROJECT_TOOLS + REVIEWER_TOOLS
 
 

@@ -136,11 +136,12 @@ name), `new_extractor`, `list_projects`, `use_extractor`, `add_papers` (PDFs whe
 Reviewer tools: `status`, `add_paper`, `pack` (builds the two sealed packets and returns one key per reader),
 `reopen_reading`, `compare`, `items`, `show_item` (both readers' rows and a crop of the page where each row's quote
 sits), `settle`, `reopen`, `file_paper`, `drop`, `report`, and the refining loop below: `get_prompt`, `add_rule`,
-`rule_outcome`, `scoreboard`.
+`rule_outcome`, `scoreboard`, and for ORCHID: `phase_labels`, `map_phases`, `export_orchid`.
 
 Reader tools take a key and reach only that key's packet: `reader_brief` (the paper and how to work, then the
 prompt as packed and its examples in parts of at most 24,000 characters, since a tool result over about 50 KB
-reaches an agent only as a file it cannot open), `reader_page_image`, `reader_page_text`, `reader_write_rows`, `reader_fix_rows` (replace or delete rows by the
+reaches an agent only as a file it cannot open), `reader_page_image` (with `grid`, a pixel ruler on the image),
+`reader_digitise` (values of points read off a figure), `reader_page_text`, `reader_write_rows`, `reader_fix_rows` (replace or delete rows by the
 line number the check gives, all or nothing, rows renumbered after), `reader_read_rows`, `reader_write_misprints`,
 `reader_check`, `reader_finish` (done needs 0 errors; partial needs a note and is only for a reading the system cut
 off; after it the rows are locked). Only a
@@ -236,6 +237,36 @@ The state rules come from ORCHID's schema and were not produced by the refining 
 three papers (5 to 15 pages, up to about 2,100 settled rows each); settled rows from before 0.3.0 carry no state and
 export nothing.
 
+## Figures and phases (0.5.0)
+
+Until 0.5.0 a figure got one `figure only` row and its points were never read. Now they are.
+
+- A value read off a figure carries a `figure` object: the figure's name, the position read (`at`), `how`
+  (`digitised` or `by eye`), a positive `reading_uncertainty`, and for a digitised reading the calibration. The checker
+  redoes a digitised value from its calibration. Only measured data (this work) or cited data (another study, named
+  in `source`) is read; a calculated curve is not.
+- `reader_page_image` with `grid` draws a ruler every 50 pixels on the image (the PDF is not changed), and
+  `reader_digitise` turns two ticks of each axis and the marked points into values, linear or logarithmic. The
+  uncertainty is the pixel uncertainty (5 pixels by default) carried through the slope. Read by eye against the grid,
+  the markers of Fig. 6 of La Roca et al., J. Alloys Compd. 688 (2016) 594, came within 0.011 J/K mol of the values
+  its Table 1 prints.
+- `compare` pairs figure rows by figure and position on the axis and calls them agreed when they differ by less than
+  the two reading uncertainties together.
+- ORCHID's release does not yet take figure values, so the exporter converts them and holds them apart in
+  `<name>_figure_values.jsonl`. A figure of another study's data is a gap (`figure_value_cited`): the value goes back to
+  that study.
+- Every phase of a state carries its printed label and, where ORCHID's phase registry (`phases/systems` of
+  orchid-data) gives one, its `model_phase`: by a TDB phase name, a standard name (fcc, bcc, hcp, sigma, a1 to a3), a
+  liquid, a unique compound formula, or the user's decision recorded with `map_phases` in the project's
+  `phase_map.json`. `phase_labels` lists what is mapped, what is not (with the registry's phases to choose from), and
+  the systems the registry does not have. `state.phases_not_observed` holds phases the paper looked for and did not find.
+- `reader_check` warns when a sample composition stands where a phase belongs, a transition names one phase (a
+  magnetic one names both states), the elements are named as phases, or a phase word is printed nowhere in the paper.
+  The exporter refuses the first two (`phase_is_a_composition`, `reaction_phases`).
+- Exporter fixes: one unit parser for kJ, J and cal per mol, mol f.u., g-atom and eV/atom, per K or not; the ℃ sign;
+  a comma read as a thousands separator only when the paper prints decimal points elsewhere; a pure element needs no
+  stated unit basis.
+
 ## Contents
 
 | Path | What is in it |
@@ -247,6 +278,7 @@ export nothing.
 | `src/parallax/compare.py` | pairs the two readings by page and printed number |
 | `src/parallax/rows.py` | the row checker; it also runs on its own as `check_rows.py`, so it imports nothing from parallax |
 | `src/parallax/orchid_export.py` | settled rows to ORCHID type B records, with the gaps listed |
+| `src/parallax/figures.py` | the pixel grid on a page image and the digitising of figure points |
 | `src/parallax/report.py` | the one-page report |
 | `src/parallax/cli.py` | the commands above |
 | `src/parallax_mcp/server.py` | parallax-mcp |
@@ -256,12 +288,15 @@ export nothing.
 
 ## Status
 
-Version 0.4.0 (2026-12) comes from the first run of the scout and the state rules on real papers: the scout's
+Version 0.5.0 (2026-12) reads figures and checks the phases of a state: values read off a figure with a pixel grid
+and their calibration, phase labels mapped to ORCHID's phase registry, and warnings for a composition, a single
+phase or an unprinted phase word where the phases of a state belong. The figure and phase tools are checked on one
+figure of a real paper and in the tests; they have not yet been through a two-reader round. Version 0.4.0 comes from the first run of the scout and the state rules on real papers: the scout's
 candidates now link to the pair's rows (none did before), a value printed as a word is a candidate, a
 partial reading is refused by `compare` and reopened until it is done, a resumed reading is told which pages already
 have rows, and the checker names a page whose table was skipped. Version 0.3.0 added the ORCHID thermodynamic state to every row and the export to ORCHID records. Version 0.2.0 added the scout. Version 0.1.0 was used for ten rounds of the ORCHID originals extraction: 35
 papers read by two independent readers through parallax-mcp, every disagreement settled on the page image, the prompt
-refined from 112 to 182 rules along the way. The scout and the state rules (183 to 191) were first run on three papers for 0.4.0. 137 tests (two of them need a checkout of orchid-data), with planted faults for the checker, the fingerprint check, the packing block, the comparison
+refined from 112 to 182 rules along the way. The scout and the state rules (183 to 191) were first run on three papers for 0.4.0. 198 tests (three of them need a checkout of orchid-data), with planted faults for the checker, the figure readings, the fingerprint check, the packing block, the comparison
 lock on reopening and the renumbering of fixed rows.
 
 Next:
@@ -279,4 +314,4 @@ citation (GitHub's "Cite this repository" button):
 > Bustamante, M. E., & Arroyave, R. (2026). parallax: two independent readers and a reviewer for extracting printed
 > values from papers (Version 0.1.0) [Software]. Zenodo. https://doi.org/10.5281/zenodo.24793870
 
-The DOI above is that of Version 0.1.0; Versions 0.2.0 to 0.4.0 get their own DOI when their Zenodo record is published. The DOI 10.5281/zenodo.24793869 names all versions together and always resolves to the newest.
+The DOI above is that of Version 0.1.0; Versions 0.2.0 to 0.5.0 get their own DOI when their Zenodo record is published. The DOI 10.5281/zenodo.24793869 names all versions together and always resolves to the newest.
