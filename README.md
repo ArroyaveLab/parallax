@@ -267,6 +267,28 @@ Until 0.5.0 a figure got one `figure only` row and its points were never read. N
   a comma read as a thousands separator only when the paper prints decimal points elsewhere; a pure element needs no
   stated unit basis.
 
+## Fe-Mn-Ga rounds (0.6.0)
+
+0.6.0 comes from the Fe-Mn-Ga rounds, about 50 papers on magnetism and phase equilibria read by two readers and a scout.
+
+- The bundled prompt has rules 192 to 214, written by the refining loop during those rounds: settings of a
+  calculation and of a measurement, the phases of a transition and of a state, numbers in a figure legend, markers that
+  follow a trend line read as a line, a measured curve read at its ends and at its minima, space groups, each
+  coefficient of a function its own row, an angle in degrees and minutes as one value, and curves that are not read (a
+  bare line credited to earlier work, a curve computed from other plotted curves).
+- A figure point whose origin the paper does not give (no legend, results of this and earlier work together) is
+  `other`, with a note saying why. A figure row on a scan passes without `value_printed`.
+- `reader_finish` refuses `done` while a page holding a figure was never viewed or a figure has no row.
+- `reopen_reading` takes an optional task that the reopened reader sees in its brief, resumes the scout, and
+  `filter_candidates` refuses a partial scout. `extend_reading` hands out a new key when the extending agent stopped.
+- Scout candidates are linked by page and every number of the value when no quote can agree (`match_kind`
+  `by_page_and_numbers`, a weaker link, shown to the user). A scout row on a scan may leave the quote empty when
+  `quote_unusable` says why.
+- Page images are capped by pixels and bytes, so a very large scanned page still reaches the reader (`render.py`).
+- The ledger is locked while an event is appended and each event is checked against the file as it is, so many agents
+  can write at once. A reader cannot empty its own file with a replace or rewrite misprints already compared.
+- Readers and scouts are told never to fill or change a field only to pass the check.
+
 ## Contents
 
 | Path | What is in it |
@@ -274,11 +296,12 @@ Until 0.5.0 a figure got one `figure only` row and its points were never read. N
 | `src/parallax/state.py` | the ledger: stages, events, refusals |
 | `src/parallax/config.py` | the settings file: where projects live, names of projects and extractor folders |
 | `src/parallax/project.py` | projects, extractor folders, PDFs in place, sealed packets and keys, the loop |
-| `src/parallax/profiles/` | the bundled prompt, oxide thermochemistry (rules 1 to 191) |
+| `src/parallax/profiles/` | the bundled prompt, oxide thermochemistry and Fe-Mn-Ga (rules 1 to 214) |
 | `src/parallax/compare.py` | pairs the two readings by page and printed number |
 | `src/parallax/rows.py` | the row checker; it also runs on its own as `check_rows.py`, so it imports nothing from parallax |
 | `src/parallax/orchid_export.py` | settled rows to ORCHID type B records, with the gaps listed |
 | `src/parallax/figures.py` | the pixel grid on a page image and the digitising of figure points |
+| `src/parallax/render.py` | page images within the size an image can travel back to a reader |
 | `src/parallax/report.py` | the one-page report |
 | `src/parallax/cli.py` | the commands above |
 | `src/parallax_mcp/server.py` | parallax-mcp |
@@ -288,7 +311,8 @@ Until 0.5.0 a figure got one `figure only` row and its points were never read. N
 
 ## Status
 
-Version 0.5.0 (2026-12) reads figures and checks the phases of a state: values read off a figure with a pixel grid
+Version 0.6.0 (2026-12) comes from the Fe-Mn-Ga rounds: rules 192 to 214, figure points of unstated origin, a
+locked ledger for many agents at once, and reopened readings told what to read. Version 0.5.0 reads figures and checks the phases of a state: values read off a figure with a pixel grid
 and their calibration, phase labels mapped to ORCHID's phase registry, and warnings for a composition, a single
 phase or an unprinted phase word where the phases of a state belong. The figure and phase tools are checked on one
 figure of a real paper and in the tests; they have not yet been through a two-reader round. Version 0.4.0 comes from the first run of the scout and the state rules on real papers: the scout's
@@ -296,7 +320,7 @@ candidates now link to the pair's rows (none did before), a value printed as a w
 partial reading is refused by `compare` and reopened until it is done, a resumed reading is told which pages already
 have rows, and the checker names a page whose table was skipped. Version 0.3.0 added the ORCHID thermodynamic state to every row and the export to ORCHID records. Version 0.2.0 added the scout. Version 0.1.0 was used for ten rounds of the ORCHID originals extraction: 35
 papers read by two independent readers through parallax-mcp, every disagreement settled on the page image, the prompt
-refined from 112 to 182 rules along the way. The scout and the state rules (183 to 191) were first run on three papers for 0.4.0. 198 tests (three of them need a checkout of orchid-data), with planted faults for the checker, the figure readings, the fingerprint check, the packing block, the comparison
+refined from 112 to 182 rules along the way. The scout and the state rules (183 to 191) were first run on three papers for 0.4.0. 243 tests (three of them need a checkout of orchid-data), with planted faults for the checker, the figure readings, the fingerprint check, the packing block, the comparison
 lock on reopening and the renumbering of fixed rows.
 
 Next:

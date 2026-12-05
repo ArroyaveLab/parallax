@@ -1,7 +1,6 @@
 """Planted rows for the checker, run as the readers run it: check_rows.py copied into a folder with one PDF.
 
-The PDF is generated here, so no paper is stored in the repository. Cases follow the original checker's planted
-rows.
+The PDF is generated here, so no paper is stored in the repository. Cases follow the station's test_check_rows.py.
 """
 import csv
 import json
@@ -165,7 +164,7 @@ def test_figure_coverage(location, warn):
 
 
 def test_a_page_with_a_skipped_table_is_named():
-    """A page with a caption row but none of its 40 drop lines (a drop table) is named; a full one is not."""
+    """A page with a caption row but none of its 40 drop lines (F007 Tables VI-XI) is named; a full one is not."""
     from parallax.rows import coverage
     drops = " ".join(f"{i}.{i % 7}3 {i + 100}.5" for i in range(1, 21))
     paper = {"raw": "Table VI. Drops at 1073 K. " + drops, "pages": ["Table VI. Drops at 1073 K. " + drops]}
@@ -202,6 +201,12 @@ def test_what_a_figure_reading_needs(folder, change, want):
     assert want in " ".join(errors(run(folder, [figure_row(**change)])))
 
 
+def test_a_figure_point_of_unstated_origin_is_other_with_a_note(folder):
+    note = "no legend; p.11 mixes this and earlier work"
+    assert errors(run(folder, [figure_row(value_type="other", note=note)])) == []
+    assert "says in note why" in " ".join(errors(run(folder, [figure_row(value_type="other", note="")])))
+
+
 @pytest.mark.parametrize("field, want", [
     ({"at": ""}, "figure.at gives where"),
     ({"reading_uncertainty": 0}, "reading_uncertainty is a positive number"),
@@ -218,6 +223,19 @@ def test_a_reading_by_eye_needs_no_calibration(folder):
     r = figure_row()
     r["figure"] = {"figure": "Fig. 2", "at": "T = 500 K", "how": "by eye", "reading_uncertainty": 1.0}
     assert errors(run(folder, [r])) == []
+
+
+SCAN = "the caption of Fig. 2 is a scan with no text layer"
+
+
+def test_a_figure_on_a_scan_needs_no_value_printed(folder):
+    """F043: every figure row of an old scan failed, since rule 198 keeps value_printed empty."""
+    r = figure_row(quote="", quote_unusable=SCAN)
+    assert errors(run(folder, [r])) == []
+    only = row(value="figure only", value_printed="", location="p.1, Fig. 2", quote="", quote_unusable=SCAN)
+    assert "without value_printed" not in " ".join(errors(run(folder, [only])))
+    table = row(value_printed="", quote="", quote_unusable=SCAN)
+    assert "without value_printed" in " ".join(errors(run(folder, [table])))
 
 
 def test_a_difference_is_not_how_a_figure_is_read(folder):

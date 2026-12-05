@@ -11,21 +11,77 @@ and the checker redoes the value from it (rows.digitised).
 from __future__ import annotations
 
 import math
+import re
 
 import pymupdf
 
+from . import render
 from .rows import digitised
 
 GRID_PX = 50
+# A caption starts a line: "Fig. 3.", "Figure 3:", "FIG. 3 Heat capacity". A mention in running text ("Fig. 3 shows",
+# "Fig. 3 of Ref. 12") is followed by a lower-case word and is not a caption.
+CAPTION = re.compile(r"^[ \t]*(?:Fig(?:ure)?|FIG(?:URE)?)\.?[ \t]*(\d{1,2}|[IVX]{1,5})"
+                     r"(?=[ \t]*[.:|]|[ \t]+[A-Z]|[ \t]*$)", re.M)
+IMAGE_SHARE = 0.1   # an image this share of the page or more is a figure (or the page is a scan); logos are smaller
+NO_TEXT = 20        # fewer characters of text than this: a scanned page
+
+
+def figure_pages(pdf) -> tuple[dict[str, list[int]], dict[int, str]]:
+    """The figures a paper prints and the pages that hold one. Returns {figure number as printed: pages of its
+    caption} and {page: what shows it holds a figure}. A page holds a figure when a caption starts a line there, an
+    image covers a tenth of it, or it has no text layer (a scan, where a figure cannot be told from text)."""
+    captions: dict[str, list[int]] = {}
+    holds: dict[int, str] = {}
+    with pymupdf.open(pdf) as doc:
+        for i, pg in enumerate(doc, 1):
+            text = pg.get_text()
+            names = list(dict.fromkeys(m.group(1) for m in CAPTION.finditer(text)))
+            for n in names:
+                captions.setdefault(n, []).append(i)
+            area = abs(pg.rect) or 1.0
+            big = any(abs(pymupdf.Rect(im["bbox"]) & pg.rect) >= IMAGE_SHARE * area for im in pg.get_image_info())
+            if names:
+                holds[i] = ", ".join(f"Fig. {n}" for n in names)
+            elif len(text.strip()) < NO_TEXT:
+                holds[i] = "no text layer"
+            elif big:
+                holds[i] = "an image"
+    return captions, holds
 
 
 def grid_png(pdf, page: int, zoom: float, clip: list[float] | None) -> bytes:
-    """The page image with a pixel ruler: a line every 50 pixels, numbered along the top and left edges, in the
-    pixels of this very image (same zoom and clip), so a point can be given as [x, y]. The PDF is not changed."""
+    return fit(pdf, page, zoom, clip)[0]
+
+
+def fit(pdf, page: int, zoom: float, clip: list[float] | None) -> tuple[bytes, float]:
+    """The ruled image of a page view and its zoom, lowered from zoom on a page too large to send (render). The
+    plain image of the view is drawn at this zoom too, so a reader's pixels map back to the page the same way on
+    either."""
     with pymupdf.open(pdf) as doc:
         pg = doc[page - 1]
-        w, h = pg.rect.width, pg.rect.height
-        rect = pymupdf.Rect(clip[0] * w, clip[1] * h, clip[2] * w, clip[3] * h) if clip else pg.rect
+        area = render.clip_rect(pg, clip) or pg.rect
+    return render.fitted(area, zoom, lambda z: ruled_png(pdf, page, z, clip))
+
+
+def zoom_used(pdf, page: int, zoom: float, clip: list[float] | None) -> float:
+    """The zoom reader_page_image showed this view at; the zoom asked when there is no such page."""
+    if clip is not None and not (isinstance(clip, list) and len(clip) == 4
+                                 and all(isinstance(v, (int, float)) for v in clip)
+                                 and 0 <= clip[0] < clip[2] <= 1 and 0 <= clip[1] < clip[3] <= 1):
+        raise ValueError("clip is [x0, y0, x1, y1], fractions of the page with x0 < x1 and y0 < y1")
+    with pymupdf.open(pdf) as doc:
+        if not 1 <= page <= doc.page_count:
+            return zoom
+    return fit(pdf, page, zoom, clip)[1]
+
+
+def ruled_png(pdf, page: int, zoom: float, clip: list[float] | None) -> bytes:
+    """The page image at exactly this zoom with a pixel ruler, a line every 50 pixels numbered along the top and left
+    edges, in the pixels of this very image, so a point can be given as [x, y]. The PDF is not changed."""
+    with pymupdf.open(pdf) as doc:
+        pg = doc[page - 1]
+        rect = render.clip_rect(pg, clip) or pg.rect
         shape = pg.new_shape()
         size = 8 / zoom
         k = 0

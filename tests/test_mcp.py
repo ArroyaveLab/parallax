@@ -1,4 +1,5 @@
 """parallax-mcp end to end on a generated PDF: two readers through their keys, then the reviewer."""
+import base64
 import json
 import os
 import shutil
@@ -389,3 +390,69 @@ def test_a_reader_digitises_a_figure_and_sees_the_grid(project):
     assert "error" in call("reader_digitise", key="not-a-key", page=1, x_axis=[[1, 1], [2, 2]],
                            y_axis=[[1, 1], [2, 2]], points=[[1, 1]])[0]
     assert "clip is" in call("reader_page_image", key=k, page=1, clip=[0.5, 0, 0.2, 1])[0]["error"]
+
+
+def marker_centre(png):
+    """Centre, in pixels, of the blue square planted on the big page."""
+    pix = pymupdf.Pixmap(png)
+    s, n, w = pix.samples, pix.n, pix.width
+    hits = [(i % w, i // w) for i in range(pix.width * pix.height)
+            if s[i * n + 2] > 200 and s[i * n] < 80 and s[i * n + 1] < 80]
+    assert hits, "marker not in the image"
+    return sum(x for x, _ in hits) / len(hits) + 0.5, sum(y for _, y in hits) / len(hits) + 0.5
+
+
+@pytest.fixture
+def big_page(tmp_path, monkeypatch):
+    """A letter page, then a page as large as the scans of Z. Metallkd. 1996 (2400 x 3400 pt), with a blue square
+    centred at (1510, 2010) pt."""
+    pdf = tmp_path / "Big_1996_Scan.pdf"
+    doc = pymupdf.open()
+    doc.new_page().insert_text((72, 72), "an ordinary page")
+    pg = doc.new_page(width=2400, height=3400)
+    pg.insert_textbox(pymupdf.Rect(100, 100, 2300, 3300), FILLER * 60, fontsize=24)
+    pg.draw_rect(pymupdf.Rect(1500, 2000, 1520, 2020), color=(0, 0, 1), fill=(0, 0, 1))
+    doc.save(pdf)
+    prompt = tmp_path / "PROMPT.md"
+    prompt.write_bytes(PROMPT.encode("utf-8"))
+    Project.create(tmp_path / "proj", prompt)
+    monkeypatch.setattr(srv, "PROJECT", tmp_path / "proj")
+    call("add_paper", paper="B001", pdf=str(pdf), doi="10.0000/big", title="big")
+    return call("pack", paper="B001")[0]["key_A"]
+
+
+@pytest.mark.parametrize("clip", [None, [0.5, 0.5, 1, 1]])
+@pytest.mark.parametrize("byte_capped", [False, True])
+def test_a_huge_page_is_rendered_within_the_limit_and_its_pixels_map_back(big_page, monkeypatch, clip, byte_capped):
+    from parallax import render
+    if byte_capped:
+        # a cap below this page's PNG, so the zoom is lowered for bytes as well as for pixels
+        first = call("reader_page_image", key=big_page, page=2, zoom=2.0, clip=clip)[1]["content"][1]["data"]
+        monkeypatch.setattr(render, "MAX_PNG_BYTES", len(base64.b64decode(first)) // 3)
+    img, res = call("reader_page_image", key=big_page, page=2, zoom=2.0, clip=clip, grid=True)
+    png = base64.b64decode(res["content"][1]["data"])
+    pix = pymupdf.Pixmap(png)
+    assert max(pix.width, pix.height) <= render.MAX_SIDE_PX and len(png) <= render.MAX_PNG_BYTES * 1.1
+    assert img["zoom"] == 2.0 and img["zoom_used"] < 2.0
+    cx, cy = marker_centre(png)
+    out, _ = call("reader_digitise", key=big_page, page=2, zoom=2.0, clip=clip, x_axis=[[0, 0], [100, 100]],
+                  y_axis=[[0, 0], [100, 100]], points=[[cx, cy]], figure="Fig. 1")
+    cal = out["points"][0]["figure_for_y"]["calibration"]
+    assert cal["zoom"] == pytest.approx(img["zoom_used"], abs=1e-4)
+    x0, y0 = (2400 * clip[0], 3400 * clip[1]) if clip else (0, 0)
+    assert x0 + cal["pixel"][0] / cal["zoom"] == pytest.approx(1510, abs=1.5)
+    assert y0 + cal["pixel"][1] / cal["zoom"] == pytest.approx(2010, abs=1.5)
+
+
+def test_an_ordinary_page_renders_exactly_as_before(project, tmp_path):
+    k = call("pack", paper="T001")[0]["key_A"]
+    pg = pymupdf.open(tmp_path / "Test_2001_Planted.pdf")[0]
+    for zoom, clip in ((2.0, None), (3.0, None), (6.0, [0, 0, 0.5, 0.5])):
+        rect = pymupdf.Rect(clip[0] * pg.rect.width, clip[1] * pg.rect.height, clip[2] * pg.rect.width,
+                            clip[3] * pg.rect.height) if clip else None
+        before = pg.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), clip=rect).tobytes("png")
+        img, res = call("reader_page_image", key=k, page=1, zoom=zoom, clip=clip)
+        assert base64.b64decode(res["content"][1]["data"]) == before and "zoom_used" not in img
+        out, _ = call("reader_digitise", key=k, page=1, zoom=zoom, clip=clip, x_axis=[[0, 0], [100, 100]],
+                      y_axis=[[0, 0], [100, 100]], points=[[10, 10]], figure="Fig. 1")
+        assert out["points"][0]["figure_for_y"]["calibration"]["zoom"] == zoom

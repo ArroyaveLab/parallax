@@ -213,6 +213,10 @@ def reader_brief(key: str, part: int = 1) -> dict:
             name, i, n, text = pieces[part - 2]
             return {"part": part, "parts": parts, "section": name, "section_part": f"{i} of {n}", "text": text}
         listing = ", ".join(f"part {k} is {nm} {i} of {n}" for k, (nm, i, n, _) in enumerate(pieces, 2))
+        adding = bool(pk.meta.get("rows_before")) and not pk.meta.get("finished")
+        going_on = bool(pk.meta.get("reopened")) and not adding
+        # From the replayed ledger, not the packet: the task of the last reopening, or none.
+        task = p.ledger.paper(pk.meta["paper"]).reopen_task.get(pk.meta["reader"], "") if going_on else ""
         return {"part": 1, "parts": parts,
                 "read_next": f"call reader_brief with part 2 to {parts} and read each in full before starting "
                              f"({listing})",
@@ -232,7 +236,21 @@ def reader_brief(key: str, part: int = 1) -> dict:
                                  "is left, then reader_finish."),
                     "your_earlier_note": pk.meta.get("note", ""),
                     "rows_in_file": len(pk.output.read_text(encoding="utf-8").splitlines())
-                    if pk.output.exists() else 0} if pk.meta.get("reopened") else {}),
+                    if pk.output.exists() else 0} if going_on else {}),
+                **({"task": task,
+                    "task_note": ("The task above is why your reading was reopened: it names what your rows still "
+                                  "lack. Read all of it on the page images and write its rows before reader_finish.")}
+                   if task else {}),
+                **({"adding_rows": ("Your reading of this paper was finished and compared. You now add rows to it, "
+                                    "and only add: the task below says what to look for. Read every brief part (the "
+                                    "prompt may have new rules), read your rows (reader_read_rows), view the page "
+                                    "images the task concerns, and append a row for every value the task covers "
+                                    f"that your rows lack. Rows 1-{pk.meta['rows_before']} were compared and cannot "
+                                    "be changed; reader_fix_rows works on the rows you add. Then reader_check and "
+                                    "reader_finish."),
+                    "task": pk.meta.get("extend_task", ""),
+                    "rows_in_file": len(pk.output.read_text(encoding="utf-8").splitlines())}
+                   if adding else {}),
                 "working_note": pj.WORKING_NOTE}
     return _call(run)
 
@@ -247,9 +265,17 @@ def reader_page_image(key: str, page: int, zoom: float = 2.0, clip: list[float] 
                       grid: bool = False) -> dict:
     """The image of one page. Values are read from here. zoom 0.5 to 6; clip [x0, y0, x1, y1] as fractions of the
     page (0 to 1) shows part of it, e.g. [0, 0.5, 1, 1] for the lower half. grid draws a pixel ruler of this very
-    image (a line every 50 pixels, numbered on the top and left edges), for reader_digitise."""
-    return _call(lambda: {"page": page, "zoom": zoom, "clip": clip, "grid": grid,
-                          IMAGE: pj.page_png(_reader(key)[1], page, zoom, clip, grid)})
+    image (a line every 50 pixels, numbered on the top and left edges), for reader_digitise. A page too large to send
+    at this zoom comes at a lower one, given as zoom_used; pass reader_digitise the zoom you asked for here."""
+    def run():
+        pk = _reader(key)[1]
+        png, used = pj.page_png(pk, page, zoom, clip, grid)
+        pj.record_view(pk, page, zoom, clip, grid)
+        out = {"page": page, "zoom": zoom, "clip": clip, "grid": grid, IMAGE: png}
+        if used != zoom:
+            out["zoom_used"] = round(used, 4)
+        return out
+    return _call(run)
 
 
 def reader_digitise(key: str, page: int, x_axis: list[list[float]], y_axis: list[list[float]],
@@ -264,9 +290,11 @@ def reader_digitise(key: str, page: int, x_axis: list[list[float]], y_axis: list
     the row's value is the y."""
     def run():
         from parallax import figures
-        _reader(key)
+        _, pk = _reader(key)
+        # the calibration keeps the zoom the image was drawn at, so its pixels map back to the page
+        used = figures.zoom_used(pk.pdf, page, zoom, clip)
         try:
-            return {"figure": figure, "points": figures.digitise(page, zoom, clip, x_axis, y_axis, points, log_x,
+            return {"figure": figure, "points": figures.digitise(page, used, clip, x_axis, y_axis, points, log_x,
                                                                  log_y, pixel_uncertainty, figure, x_label, y_label)}
         except ValueError as e:
             raise pj.ProjectError(str(e)) from None
@@ -318,8 +346,10 @@ def reader_check(key: str) -> dict:
 
 
 def reader_finish(key: str, status: Literal["done", "partial"], note: str = "") -> dict:
-    """End your reading. done needs 0 rows with errors; partial needs a note saying what is left. After this your
-    rows cannot be changed. The note also gives the reason for every WARN the checker left."""
+    """End your reading. done needs 0 rows with errors, every page that holds a figure viewed with reader_page_image,
+    and a row citing every figure the paper prints (a `figure only` row for a figure with nothing to read); partial
+    needs a note saying what is left. After this your rows cannot be changed. The note also gives the reason for
+    every WARN the checker left."""
     def run():
         p, pk = _reader(key)
         return pj.finish(p, pk, status, note)
@@ -366,8 +396,10 @@ def pack_scout(paper: str) -> dict:
 
 def filter_candidates(paper: str) -> dict:
     """After the scout and both readers have finished: match each candidate against the pair's rows by page, quote
-    and number. A match is linked (covered), shown to the user and never hidden; every other candidate waits for the
-    user's decision. The paper cannot be concluded while one is undecided."""
+    and number, or, where no quote agrees, by page and every number of the value (match_kind by_page_and_numbers,
+    a weaker link). A match is linked (covered) with its kind, shown to the user and never hidden; every other
+    candidate waits for the user's decision. The paper cannot be concluded while one is undecided. A scout that
+    finished partial is refused: reopen_reading it (reader S) first."""
     return _call(lambda: _project().filter_candidates(paper))
 
 
@@ -419,21 +451,48 @@ def decide_candidates(candidates: list[str], decision: Literal["relevant", "not_
     return _call(lambda: _project().decide_candidates(candidates, decision, user_words, by, reason))
 
 
-def reopen_reading(paper: str, reader: Literal["A", "B"], reason: str, by: str) -> dict:
+def reopen_reading(paper: str, reader: Literal["A", "B", "S"], reason: str, by: str, task: str = "") -> dict:
     """Before the comparison, let one reader go on with its own reading: fix rows the check names, read what a
     partial reading left, or resume a reading whose agent stopped before finishing (its session ended). Returns a
     new key for that reader only (the old one stops working). Start a fresh parallax-reader with just the key; the
     reader sees its own rows and note, never the reason or the other reading. Use it instead of packing again,
-    which would throw the reading away."""
+    which would throw the reading away.
+
+    reader S reopens the scout the same way (start a fresh parallax-scout with key_S), at any time until the user
+    has decided one of its candidates; candidates already filtered are set aside and filter_candidates runs again
+    when the scout has finished.
+
+    task is optional and is the one thing the reader is told about why it was reopened: its brief shows it beside
+    its earlier note. Without it a reader reopened for missing material does not know what is missing and finishes
+    again without it. Write it yourself and say only what to read (every marker of Fig. 3b, Table 2 to its last
+    line, p.5 to p.7), as you would to a reader who is alone with the paper. Never put in it the other reader's
+    rows, values, counts, key or findings, or that the other reader has something: the tool cannot check what the
+    text means, so keeping the readings independent here rests on you. reason is for the ledger and may say more;
+    the reader never sees it."""
     def run():
         p = _project()
-        return {"paper": paper, "reader": reader, f"key_{reader}": p.reopen_reading(paper, reader, reason, by),
+        return {"paper": paper, "reader": reader, f"key_{reader}": p.reopen_reading(paper, reader, reason, by, task),
+                "stage": p.ledger.paper(paper).stage.value}
+    return _call(run)
+
+
+def extend_reading(paper: str, reader: Literal["A", "B"], task: str, by: str) -> dict:
+    """After the comparison, let one reader add rows to its own reading: values a rule written since asks for, or a
+    figure it read in part where the comparison showed disagreements. The compared rows stay as they are; the reader
+    reads with the current prompt and is told task. Give both readers the same task, saying only what to look for
+    (the legends of every figure, every marker of Fig. 3b), never what the other reading has. Returns a new key for
+    that reader (the old one stops working). When the readers have finished, compare again: disagreements already
+    listed keep their verdicts, and only new ones become items."""
+    def run():
+        p = _project()
+        return {"paper": paper, "reader": reader, f"key_{reader}": p.extend_reading(paper, reader, task, by),
                 "stage": p.ledger.paper(paper).stage.value}
     return _call(run)
 
 
 def compare(paper: str) -> dict:
-    """Compare the two finished readings; every line that is not agreed becomes a disagreement to settle. The result
+    """Compare the two finished readings; every line that is not agreed becomes a disagreement to settle. After
+    extend_reading it compares again and adds only the new disagreements. The result
     also counts, per label field (topic, value_type, system, phases, source, uncertainty_meaning and the rest), the
     paired rows whose labels differ, and the rows only one reader has. Those are not items; label_diff lists them."""
     def run():
@@ -789,7 +848,7 @@ READER_TOOLS = [reader_brief, reader_page_text, reader_page_image, reader_digiti
                 reader_write_misprints, reader_check, reader_finish]
 PROJECT_TOOLS = [setup_location, list_projects, new_project, new_extractor, use_extractor, add_papers]
 REVIEWER_TOOLS = [status, add_paper, pack, pack_scout, filter_candidates, candidates, show_candidates,
-                  decide_candidates, reopen_reading, compare, label_diff, items, show_item,
+                  decide_candidates, reopen_reading, extend_reading, compare, label_diff, items, show_item,
                   show_items, settle, settle_many, reopen, add_rule, amend_rule, rule_outcome,
                   get_prompt, scoreboard, report, file_paper, phase_labels, map_phases, export_orchid, drop]
 TOOLS = READER_TOOLS + PROJECT_TOOLS + REVIEWER_TOOLS

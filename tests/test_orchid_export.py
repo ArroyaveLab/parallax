@@ -322,7 +322,7 @@ def fake_registry(root):
 
 
 def test_phase_labels_get_the_model_phase_orchid_would_give(tmp_path):
-    reg = ox.PhaseRegistry(fake_registry(tmp_path), {"fe-ga": {"\u03b1": {"model_phase": "BCC_A2", "by": "Reviewer"},
+    reg = ox.PhaseRegistry(fake_registry(tmp_path), {"fe-ga": {"\u03b1": {"model_phase": "BCC_A2", "by": "Michael"},
                                                                "\u03b2": "SIGMA"}})
 
     def m(label):
@@ -425,15 +425,15 @@ def test_phase_labels_and_the_users_mapping_through_the_tools(project, tmp_path)
     # two registry compounds share the formula, so the label is the user's to decide
     assert out["unmapped"] == {"O-P-SC": {"labels": {"ScPO4": 1},
                                           "registry_phases": ["LIQUID", "SCPO4_MONAZITE", "SCPO4_XENOTIME"]}}
-    bad, _ = call("map_phases", system="Sc-P-O", labels=["ScPO4"], model_phase="ZIRCON", by="Reviewer", words="x")
+    bad, _ = call("map_phases", system="Sc-P-O", labels=["ScPO4"], model_phase="ZIRCON", by="Michael", words="x")
     assert "not a phase of the O-P-SC TDB files" in bad["error"]
     nobody, _ = call("map_phases", system="O-P-Sc", labels=["ScPO4"], model_phase="SCPO4_XENOTIME", by="", words="")
     assert "who decided" in nobody["error"]
-    ok, _ = call("map_phases", system="O-P-Sc", labels=["ScPO4"], model_phase="scpo4_xenotime", by="Reviewer",
+    ok, _ = call("map_phases", system="O-P-Sc", labels=["ScPO4"], model_phase="scpo4_xenotime", by="Michael",
                  words="ScPO4 here is xenotime")
     assert ok["model_phase"] == "SCPO4_XENOTIME" and ok["labels_decided_in_system"] == 1
     saved = json.loads(Path(ok["file"]).read_text(encoding="utf-8"))["O-P-SC"]["ScPO4"]
-    assert saved["by"] == "Reviewer" and saved["words"] == "ScPO4 here is xenotime"
+    assert saved["by"] == "Michael" and saved["words"] == "ScPO4 here is xenotime"
     # the checkout is kept, so the next calls need no orchid_data
     assert call("phase_labels")[0]["mapped"] == {"O-P-SC": {"ScPO4": "SCPO4_XENOTIME"}}
     exp, _ = call("export_orchid", contributor_name="Test Contributor", output_dir=str(tmp_path / "out"))

@@ -24,6 +24,7 @@ import re
 import secrets
 import shutil
 import textwrap
+from collections import Counter
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
@@ -31,7 +32,7 @@ from pathlib import Path
 import pymupdf
 
 from . import compare as cmp
-from . import config
+from . import config, render
 from . import rows as checker
 from . import scout as sc
 from .state import Cause, Decision, Kind, Ledger, LedgerError, Reader, Stage
@@ -220,6 +221,11 @@ class Packet:
     def misprints(self) -> Path:
         return self.folder / "misprints.jsonl"
 
+    @property
+    def views(self) -> Path:
+        """Every reader_page_image of this reading, one line each, appended; it stays through a reopening."""
+        return self.folder / "views.jsonl"
+
     def save_meta(self) -> None:
         (self.folder / "meta.json").write_text(json.dumps(self.meta, indent=1), encoding="utf-8")
 
@@ -396,9 +402,11 @@ class Extraction:
                 if (self.prompt_dir / name).exists():
                     shutil.copy2(self.prompt_dir / name, folder / name)
         key = secrets.token_urlsafe(24)
+        # views_recorded marks a reading whose page views are all in views.jsonl; a packet made before that has
+        # views no file holds, so finish does not ask it for them.
         Packet(folder, {"paper": paper, "reader": label, "key_sha256": _sha(key.encode()),
                         "prompt_version": version, "pdf": str(pdf), "sha256": rec.get("sha256", ""),
-                        "finished": None}).save_meta()
+                        "finished": None, "views_recorded": True}).save_meta()
         self.ledger.record(event, paper, "parallax", **({} if scout else {"reader": label}), prompt_version=version,
                            **kept)
         return key
@@ -409,13 +417,19 @@ class Extraction:
             raise ProjectError(f"{paper} reader {reader} is not packed")
         return Packet(folder, json.loads((folder / "meta.json").read_text(encoding="utf-8")))
 
-    def reopen_reading(self, paper: str, reader: str, reason: str, by: str) -> str:
+    def reopen_reading(self, paper: str, reader: str, reason: str, by: str, task: str = "") -> str:
         """Let a reader go on with its own reading before the comparison (fix rows the check names, read what a
         partial reading left, or resume one whose agent stopped before finishing) and return its new key. The
         reader keeps the prompt it was packed with, so the round is not mixed, and sees only its own rows and its
-        finishing note (or, for an unfinished reading, where its rows stop); the reason stays in the ledger."""
+        finishing note (or, for an unfinished reading, where its rows stop); the reason stays in the ledger. task,
+        if given, is shown to the reader in its brief: it must say only what to read (a page, a table, a figure),
+        never what the other reading holds. It is kept in the ledger event, so it is there after a reload.
+        reader "S" reopens the scout the same way, until the user decides one of its candidates; its candidates are
+        filtered again when it has finished."""
         pk = self.packet(paper, reader)
-        self.ledger.allowed(Kind.READING_REOPENED, paper, by, reader=pk.meta["reader"], reason=reason)
+        # An event without a task is written as it always was.
+        data = dict(reader=pk.meta["reader"], reason=reason, **({"task": task.strip()} if task.strip() else {}))
+        self.ledger.allowed(Kind.READING_REOPENED, paper, by, **data)
         self._keep_packed_prompt(pk)
         unfinished = not pk.meta.get("finished")
         if unfinished:
@@ -426,7 +440,36 @@ class Extraction:
         pk.meta.update(key_sha256=_sha(key.encode()), finished=None, reopened=pk.meta.get("reopened", 0) + 1,
                        resumed_unfinished=unfinished)
         pk.save_meta()
-        self.ledger.record(Kind.READING_REOPENED, paper, by, reader=pk.meta["reader"], reason=reason)
+        self.ledger.record(Kind.READING_REOPENED, paper, by, **data)
+        return key
+
+    def extend_reading(self, paper: str, reader: str, task: str, by: str) -> str:
+        """After the comparison, let a reader add rows to its own reading and return its new key. The rows the
+        comparison saw cannot be changed or removed; the reader reads with the current prompt (a rule written since
+        is what it adds for) and is told task, which must say only what to look for, the same for both readers,
+        never what the other reading holds. compare then compares the added rows."""
+        pk = self.packet(paper, reader)
+        if not task.strip():
+            raise ProjectError("say what the reader is to add")
+        rows_before = len(_jsonl(pk.output)) if pk.output.exists() else 0
+        pp = self.ledger.paper(paper)
+        if Reader(pk.meta["reader"]) in pp.extending:
+            rows_before = pp.extending[Reader(pk.meta["reader"])]
+        data = dict(reader=pk.meta["reader"], task=task, rows_before=rows_before,
+                    prompt_version=self.prompt_version())
+        self.ledger.allowed(Kind.READING_EXTENDED, paper, by, **data)
+        if pk.meta.get("prompt_version") != self.prompt_version():
+            old = pk.folder / "PROMPT.md"
+            if old.exists():
+                shutil.copy2(old, pk.folder / f"PROMPT_{pk.meta['prompt_version']}.md")
+            shutil.copy2(self.prompt_dir / "PROMPT.md", pk.folder / "PROMPT.md")
+            if (self.prompt_dir / "example_rows.jsonl").exists():
+                shutil.copy2(self.prompt_dir / "example_rows.jsonl", pk.folder / "example_rows.jsonl")
+        key = secrets.token_urlsafe(24)
+        pk.meta.update(key_sha256=_sha(key.encode()), finished=None, extended=pk.meta.get("extended", 0) + 1,
+                       extend_task=task, rows_before=rows_before, extend_prompt_version=self.prompt_version())
+        pk.save_meta()
+        self.ledger.record(Kind.READING_EXTENDED, paper, by, **data)
         return key
 
     def _keep_packed_prompt(self, pk: Packet) -> None:
@@ -448,7 +491,10 @@ class Extraction:
         note = ""
         for line in self.ledger.path.read_text(encoding="utf-8").splitlines():
             e = json.loads(line) if line.strip() else {}
-            if e.get("kind") == Kind.RETURNED.value and e.get("paper") == paper and e.get("reader") == reader:
+            if e.get("paper") != paper:
+                continue
+            if (e.get("kind") == Kind.RETURNED.value and e.get("reader") == reader) or \
+                    (reader == "S" and e.get("kind") == Kind.SCOUT_RETURNED.value):
                 note = e.get("note", "")
         return note
 
@@ -645,15 +691,51 @@ class Extraction:
     def compare(self, paper: str) -> dict:
         a, b = self.packet(paper, "A"), self.packet(paper, "B")
         # A partial reading leaves values unread; comparing it would make the other reader's rows look unmatched.
-        # There is no volume limit, so a partial reading is reopened until it is done.
+        # There is no volume limit, so a partial reading is reopened until it is done (Michael, 2026-12-03).
         partial = [pk.meta["reader"] for pk in (a, b) if pk.meta.get("finished") == "partial"]
         if partial:
             raise ProjectError(f"reader {', '.join(partial)} of {paper} finished partial; reopen_reading and let it "
                                "read to the end before the comparison")
+        pp = self.ledger.paper(paper)
+        if pp.compared is not None and pp.extending:
+            return self._compare_added(paper, a, b)
         self.ledger.allowed(Kind.COMPARED, paper, "parallax", counts={"pending": 1})
         counts, items = cmp.compare_paper(paper, a.output, b.output, self.root / "readings")
         self.ledger.record(Kind.COMPARED, paper, "parallax", counts=counts, items=items)
         return {"counts": counts, "disagreements": len(items)}
+
+    def _compare_added(self, paper: str, a: Packet, b: Packet) -> dict:
+        """Compare again after rows were added. Rows pair within a place (page and printed number), so only the
+        places that got an added row can change: every disagreement there becomes a new item, numbered on from the
+        last one, even one that looks like an earlier item (the earlier verdict judged other rows). Elsewhere a
+        disagreement already listed keeps its item and verdict; one that is not (an added row paired across places)
+        is new too. Earlier items no longer found stay as settled."""
+        self.ledger.allowed(Kind.COMPARED, paper, "parallax", counts={"pending": 1}, added=True, items=[])
+        pp = self.ledger.paper(paper)
+        touched = set()
+        for pk in (a, b):
+            before = pp.extending.get(Reader(pk.meta["reader"]))
+            if before is not None:
+                added = _jsonl(pk.output)[before:]
+                touched |= {(v["pdf_page"], cmp.first_number(v["value_printed"]))
+                            for v in cmp.value_rows_from(added, paper)}
+        counts, found = cmp.compare_paper(paper, a.output, b.output, self.root / "readings")
+        place = lambda i: {(i["page"], i["value"]), (i["page"], i.get("value_b", ""))}  # noqa: E731
+        known = Counter((i.status, i.page, i.value, i.value_b) for i in pp.items.values())
+        last = max((int(i.rsplit("-", 1)[1]) for i in pp.items), default=0)
+        new, kept = [], 0
+        for it in found:
+            k = (it["status"], it["page"], it["value"], it.get("value_b", ""))
+            if not place(it) & touched and known[k]:
+                known[k] -= 1
+                kept += 1
+                continue
+            last += 1
+            new.append({**it, "id": f"{paper}-{last:03d}"})
+        self.ledger.record(Kind.COMPARED, paper, "parallax", counts=counts, items=new, added=True,
+                           places=sorted(f"p.{pg} {v}" for pg, v in touched))
+        return {"counts": counts, "disagreements": len(new), "added": True, "places_with_added_rows": len(touched),
+                "earlier_items_elsewhere": kept}
 
     # ------------------------------------------------------------ the scout and the user's decisions
     def scout_rows(self, paper: str) -> list[dict]:
@@ -664,16 +746,22 @@ class Extraction:
         page with a matching quote is linked to the pair row(s) (covered); every other one waits for the user.
         Nothing is dropped."""
         a, b = self.packet(paper, "A"), self.packet(paper, "B")
-        rows = self.scout_rows(paper)
+        # As compare refuses a partial reader: a partial scout left values unlisted, and the user would decide on a
+        # part of the paper.
+        if self.packet(paper, "S").meta.get("finished") == "partial":
+            raise ProjectError(f"the scout of {paper} finished partial; reopen_reading the scout (reader S) and let it "
+                               "read to the end before its candidates are filtered")
+        rows =[r for r in self.scout_rows(paper) if not sc.is_figure_only(r)]   # a seen figure, not a value
         found = sc.match(rows, _jsonl(a.output), _jsonl(b.output))
         cands = [{"id": sc.candidate_id(paper, int(r["row"])), "page": str(checker.page_of(r["location"]) or ""),
                   "material": r["material"], "property": r["property"],
-                  "value": f"{r['value_printed']} {r.get('unit', '')}".strip(), "covered_by": r["covered_by"]}
+                  "value": sc.shown_value(r), "covered_by": r["covered_by"], "match_kind": r["match_kind"]}
                  for r in found]
         self.ledger.record(Kind.CANDIDATES_FILTERED, paper, "parallax", candidates=cands)
         self.write_candidates(paper)
         covered = sum(bool(c["covered_by"]) for c in cands)
-        return {"paper": paper, "candidates": len(cands), "covered": covered, "open": len(cands) - covered}
+        return {"paper": paper, "candidates": len(cands), "covered": covered, "open": len(cands) - covered,
+                "covered_by_kind": dict(Counter(c["match_kind"] for c in cands if c["covered_by"]))}
 
     def write_candidates(self, paper: str) -> Path:
         """scout/<paper>.jsonl: every scout row with its links to the pair and the user's decision, rewritten after
@@ -686,7 +774,7 @@ class Extraction:
             c = (pp.candidates or {}).get(sc.candidate_id(paper, int(r["row"])))
             if c is None:
                 continue
-            lines.append(json.dumps({**r, "candidate": c.id, "covered_by": c.covered_by,
+            lines.append(json.dumps({**r, "candidate": c.id, "covered_by": c.covered_by, "match_kind": c.match_kind,
                                      "decision": c.decision.value if c.decision else None, "reason": c.reason,
                                      "user_words": c.user_words, "rule": c.rule}, ensure_ascii=False))
         out.write_text("".join(x + "\n" for x in lines), encoding="utf-8", newline="\n")
@@ -705,10 +793,11 @@ class Extraction:
                 continue
             key = " ".join(str(r["property"]).lower().split())
             by_prop.setdefault(key, []).append({
-                "id": c.id, "material": r["material"], "value": f"{r['value_printed']} {r.get('unit', '')}".strip(),
+                "id": c.id, "material": r["material"], "value": sc.shown_value(r),
                 "page": c.page, "quote": r["quote"], "source": r.get("source", ""),
                 "conditions": r.get("conditions", ""), "note": r.get("note", ""),
-                "covered_by": c.covered_by, "decision": c.decision.value if c.decision else None,
+                "covered_by": c.covered_by, "match_kind": c.match_kind,
+                "decision": c.decision.value if c.decision else None,
                 **({"reason": c.reason} if c.reason else {}), **({"rule": c.rule} if c.rule else {})})
         return [{"property": k, "count": len(v), "candidates": v} for k, v in
                 sorted(by_prop.items(), key=lambda kv: (-len(kv[1]), kv[0]))]
@@ -766,7 +855,7 @@ class Extraction:
             if r is None:
                 return None
             band = pymupdf.Rect(pg.rect.x0, max(pg.rect.y0, r.y0 - 60), pg.rect.x1, min(pg.rect.y1, r.y1 + 60))
-            return pg.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), clip=band).tobytes("png")
+            return render.png(pg, zoom, band)[0]
 
 
 def crop_rect(pg: pymupdf.Page, value: str, quote: str = "") -> pymupdf.Rect | None:
@@ -816,9 +905,11 @@ def page_text(pk: Packet, page: int) -> str:
         return doc[page - 1].get_text()
 
 
-def page_png(pk: Packet, page: int, zoom: float = 2.0, clip: list[float] | None = None, grid: bool = False) -> str:
-    """Base64 PNG of one page; clip is [x0, y0, x1, y1] as fractions of the page (0 to 1). With grid, a pixel ruler
-    of this image is drawn over it, for digitising."""
+def page_png(pk: Packet, page: int, zoom: float = 2.0, clip: list[float] | None = None,
+             grid: bool = False) -> tuple[str, float]:
+    """Base64 PNG of one page and the zoom it was rendered at (lower than asked on a page too large to send, see
+    render); clip is [x0, y0, x1, y1] as fractions of the page (0 to 1). With grid, a pixel ruler of this image is
+    drawn over it, for digitising."""
     if not 0.5 <= zoom <= 6:
         raise ProjectError("zoom must be between 0.5 and 6")
     if clip is not None and not (len(clip) == 4 and 0 <= clip[0] < clip[2] <= 1 and 0 <= clip[1] < clip[3] <= 1):
@@ -826,18 +917,57 @@ def page_png(pk: Packet, page: int, zoom: float = 2.0, clip: list[float] | None 
     with pymupdf.open(pk.pdf) as doc:
         if not 1 <= page <= doc.page_count:
             raise ProjectError(f"p.{page} does not exist, the PDF has {doc.page_count} pages")
-    if grid:
-        from .figures import grid_png
-        return base64.b64encode(grid_png(pk.pdf, page, zoom, clip)).decode()
-    with pymupdf.open(pk.pdf) as doc:
-        pg = doc[page - 1]
-        rect = None
-        if clip:
-            x0, y0, x1, y1 = clip
-            w, h = pg.rect.width, pg.rect.height
-            rect = pymupdf.Rect(x0 * w, y0 * h, x1 * w, y1 * h)
-        png = pg.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), clip=rect).tobytes("png")
-    return base64.b64encode(png).decode()
+    from .figures import fit
+    png, used = fit(pk.pdf, page, zoom, clip)
+    if not grid:
+        with pymupdf.open(pk.pdf) as doc:
+            pg = doc[page - 1]
+            png = pg.get_pixmap(matrix=pymupdf.Matrix(used, used), clip=render.clip_rect(pg, clip)).tobytes("png")
+    return base64.b64encode(png).decode(), used
+
+
+def record_view(pk: Packet, page: int, zoom: float, clip: list[float] | None, grid: bool) -> None:
+    """Keep that a page image was shown, in the packet, so finish knows after a restart which pages were viewed."""
+    from datetime import datetime, timezone
+    view = {"time": datetime.now(timezone.utc).isoformat(timespec="seconds"), "page": page, "zoom": zoom,
+            "clip": clip, "grid": grid}
+    with pk.views.open("a", encoding="utf-8", newline="\n") as f:
+        f.write(json.dumps(view) + "\n")
+
+
+def viewed_pages(pk: Packet) -> set[int]:
+    out = set()
+    lines = pk.views.read_text(encoding="utf-8").splitlines() if pk.views.exists() else []
+    for line in lines:
+        try:
+            v = json.loads(line)
+        except json.JSONDecodeError:
+            continue   # a line cut short by a crash; the views before and after it still count
+        if isinstance(v, dict) and isinstance(v.get("page"), int):
+            out.add(v["page"])
+    return out
+
+
+def figure_gaps(pk: Packet) -> list[str]:
+    """Why a reading cannot be done yet for its figures: pages holding a figure never viewed as an image, and
+    figures printed in the paper that no row cites. Pages are asked for only when every view of the reading was
+    recorded; a scan has no captions, so only its unviewed pages count."""
+    from .figures import figure_pages
+    captions, holds = figure_pages(pk.pdf)
+    out = []
+    if pk.meta.get("views_recorded"):
+        seen = viewed_pages(pk)
+        unviewed = [f"p.{p} ({why})" for p, why in sorted(holds.items()) if p not in seen]
+        if unviewed:
+            out.append("pages holding a figure were never viewed with reader_page_image: " + ", ".join(unviewed))
+    rows = _jsonl(pk.output) if pk.output.exists() else []
+    places = checker.row_places(rows)
+    missing = [f"Fig. {n} (p.{', p.'.join(map(str, pages))})" for n, pages in
+               sorted(captions.items(), key=lambda kv: (len(kv[0]), kv[0]))
+               if not checker.points_at(checker.FIGURE_WORD, n, places)]
+    if missing:
+        out.append("figures with no row citing them in location: " + ", ".join(missing))
+    return out
 
 
 def write_lines(pk: Packet, path: Path, records: list[dict], mode: str) -> int:
@@ -845,6 +975,13 @@ def write_lines(pk: Packet, path: Path, records: list[dict], mode: str) -> int:
         raise ProjectError("this reading is finished; it can no longer be changed")
     if mode not in ("append", "replace"):
         raise ProjectError("mode must be append or replace")
+    if mode == "replace" and pk.meta.get("rows_before") and path == pk.output:
+        raise ProjectError(f"rows 1-{pk.meta['rows_before']} were compared and stay as they are; append new rows")
+    # F028 A wiped seven compared misprints with an empty replace; a reader cannot read them back to rewrite them.
+    if mode == "replace" and pk.meta.get("rows_before") and path == pk.misprints:
+        raise ProjectError("the misprints were compared and stay as they are; append new ones")
+    if mode == "replace" and not records and path.exists() and path.read_text(encoding="utf-8").strip():
+        raise ProjectError("replace with nothing would empty the file; append, or give the whole new list")
     if not all(isinstance(r, dict) for r in records):
         raise ProjectError("each record must be a JSON object")
     text = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in records)
@@ -869,6 +1006,8 @@ def fix_lines(pk: Packet, replace: list[dict], delete: list[int]) -> dict:
         raise ProjectError("a line is named twice")
     if bad := [n for n in targets if not 1 <= n <= len(lines)]:
         raise ProjectError(f"no line {bad[0]}; the file has {len(lines)} rows")
+    if (fixed := pk.meta.get("rows_before")) and (old := [n for n in targets if n <= fixed]):
+        raise ProjectError(f"line {old[0]} was compared and stays as it is; only lines after {fixed} can change")
     for fx in replace:
         lines[fx["line"] - 1] = json.dumps(fx["row"], ensure_ascii=False)
     gone = set(delete)
@@ -920,6 +1059,12 @@ def finish(project: Extraction, pk: Packet, status: str, note: str = "") -> dict
     result = check(pk)
     if status == "done" and result["errors"]:
         raise ProjectError(f"{result['errors']} rows with errors; fix them or finish as partial with a note")
+    # Readers called readings done with whole figure pages never viewed, or a figure without a row (four papers,
+    # each a wasted comparison); a figure with nothing to read still gets its `figure only` row.
+    if status == "done" and (gaps := figure_gaps(pk)):
+        raise ProjectError("not done: " + "; ".join(gaps) + ". View each such page with reader_page_image and write "
+                           "the rows of every figure on it; a figure with nothing to read (a schematic, a micrograph) "
+                           "gets one `figure only` row with the figure in its location")
     if status == "partial" and not note.strip():
         raise ProjectError("a partial reading needs a note saying what is left (pages not viewed, last page done)")
     paper, reader = pk.meta["paper"], pk.meta["reader"]

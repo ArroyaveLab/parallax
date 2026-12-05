@@ -5,6 +5,7 @@ import shutil
 from test_mcp import PROMPT, SECOND, brief, call, read_and_settle, row
 
 from parallax.project import Project
+from parallax.state import Ledger, Reader
 
 
 def sec_row(n=2):
@@ -66,6 +67,64 @@ def test_a_partial_reading_is_reopened_not_thrown_away(project):
     events = [json.loads(x) for x in (project / "ledger.jsonl").read_text(encoding="utf-8").splitlines()]
     reopened = [e for e in events if e["kind"] == "reading_reopened"]
     assert len(reopened) == 1 and reopened[0]["reason"] == reason and reopened[0]["by"] == "Opus"
+
+
+def test_a_reopened_reader_is_told_its_task_and_not_the_reason(project):
+    keys = call("pack", paper="T001")[0]
+    for k in keys.values():
+        call("reader_write_rows", key=k, rows=[row(1)])
+        call("reader_finish", key=k, status="done", note="all pages read")
+    reason = "B has a heat capacity row on p.1 that A lacks"   # for the ledger only
+    task = "Read the heat capacity sentence on p.1 and write its value."
+    ka = call("reopen_reading", paper="T001", reader="A", reason=reason, by="Opus", task=f"  {task} ")[0]["key_A"]
+    b = brief(ka)
+    assert b["task"] == task and "task_note" in b
+    assert b["your_earlier_note"] == "all pages read" and "reopened" in b   # beside the resume note, not instead
+    assert reason not in json.dumps(b)
+
+    # The task is in the ledger event, and a ledger replayed from the file alone gives it back.
+    events = [json.loads(x) for x in (project / "ledger.jsonl").read_text(encoding="utf-8").splitlines()]
+    (ev,) = [e for e in events if e["kind"] == "reading_reopened"]
+    assert ev["task"] == task and ev["reason"] == reason
+    assert Ledger(project / "ledger.jsonl").paper("T001").reopen_task == {Reader.A: task}
+    meta = project / "packets" / "T001" / "A" / "meta.json"
+    assert task not in meta.read_text(encoding="utf-8")   # the brief below can only have it from the ledger
+    assert brief(ka)["task"] == task
+
+    # Reader B, not reopened, is told nothing.
+    assert "task" not in brief(keys["key_B"]) and "reopened" not in brief(keys["key_B"])
+
+    # A later reopening without a task does not show the old one again.
+    call("reader_write_rows", key=ka, rows=[sec_row()])
+    call("reader_finish", key=ka, status="done")
+    ka2 = call("reopen_reading", paper="T001", reader="A", reason="check again", by="Opus")[0]["key_A"]
+    b2 = brief(ka2)
+    assert "task" not in b2 and "task_note" not in b2 and "reopened" in b2
+
+
+def test_reopening_without_a_task_is_as_before(project):
+    keys = call("pack", paper="T001")[0]
+    call("reader_write_rows", key=keys["key_A"], rows=[row(1)])
+    call("reader_finish", key=keys["key_A"], status="done")
+    for n, extra in enumerate(({}, {"task": ""}, {"task": "  "})):
+        ka = call("reopen_reading", paper="T001", reader="A", reason="r", by="Opus", **extra)[0]["key_A"]
+        b = brief(ka)
+        assert "task" not in b and "task_note" not in b
+        assert {"reopened", "your_earlier_note", "rows_in_file"} <= set(b)
+        events = [json.loads(x) for x in (project / "ledger.jsonl").read_text(encoding="utf-8").splitlines()]
+        reopened = [e for e in events if e["kind"] == "reading_reopened"]
+        assert len(reopened) == n + 1
+        assert set(reopened[-1]) == {"time", "kind", "paper", "by", "reader", "reason"}
+        call("reader_finish", key=ka, status="done")
+
+
+def test_packing_again_drops_the_task_of_the_earlier_reading(project):
+    keys = call("pack", paper="T001")[0]
+    call("reader_write_rows", key=keys["key_A"], rows=[row(1)])
+    call("reader_finish", key=keys["key_A"], status="done")
+    call("reopen_reading", paper="T001", reader="A", reason="r", by="Opus", task="read p.1 again")
+    call("pack", paper="T001")
+    assert Ledger(project / "ledger.jsonl").paper("T001").reopen_task == {}
 
 
 def test_reopen_needs_a_packed_reading_and_a_reason(project):
@@ -273,7 +332,7 @@ def test_arguments_sent_as_text_are_converted(project):
 
 
 def test_a_partial_reading_without_errors_is_not_compared(project):
-    """No volume limit: a reader that stops by choice is reopened, never compared."""
+    """No volume limit: a reader that stops by choice is reopened, never compared (F007, 2026-12-03)."""
     keys = call("pack", paper="T001")[0]
     call("reader_write_rows", key=keys["key_A"], rows=[row(1)])
     call("reader_finish", key=keys["key_A"], status="partial", note="table I left for its size")
@@ -285,3 +344,104 @@ def test_a_partial_reading_without_errors_is_not_compared(project):
     ka = call("reopen_reading", paper="T001", reader="A", reason="read to the end", by="test")[0]["key_A"]
     call("reader_finish", key=ka, status="done")
     assert "counts" in call("compare", paper="T001")[0]
+
+
+def test_a_compared_reading_takes_added_rows_only(project):
+    keys = call("pack", paper="T001")[0]
+    call("reader_write_rows", key=keys["key_A"], rows=[row(1), sec_row(2)])
+    call("reader_write_rows", key=keys["key_B"], rows=[row(1)])
+    for k in keys.values():
+        call("reader_finish", key=k, status="done")
+    assert "not compared" in call("extend_reading", paper="T001", reader="A", task="x", by="Opus")[0]["error"]
+    call("compare", paper="T001")
+    (first,) = call("items", paper="T001")[0]["items"]
+    call("settle", item=first["id"], verdict="A", cause="reader_slip", basis="p.1 crop", by="Opus")
+    assert "say what" in call("extend_reading", paper="T001", reader="B", task=" ", by="Opus")[0]["error"]
+
+    task = "every heat capacity printed on p.1"
+    out = call("extend_reading", paper="T001", reader="B", task=task, by="Opus")[0]
+    kb = out["key_B"]
+    assert out["stage"] == "reading"
+    call("reader_write_rows", key=kb, rows=[sec_row(2)])
+    # The agent stopped before finishing (F018, F041): extending again hands out a new key, keeps the added row and
+    # still counts from the rows the comparison saw.
+    kb = call("extend_reading", paper="T001", reader="B", task=task, by="Opus")[0]["key_B"]
+    assert "error" in call("reader_read_rows", key=out["key_B"])[0]
+    assert rows_of(project, "B") == [row(1), sec_row(2)]
+    call("reader_fix_rows", key=kb, delete=[2])
+    b = brief(kb)
+    assert b["task"] == task and b["rows_in_file"] == 1 and "your_earlier_note" not in b
+    assert "compared" in call("reader_fix_rows", key=kb, delete=[1])[0]["error"]
+    assert "compared" in call("reader_write_rows", key=kb, rows=[row(1)], mode="replace")[0]["error"]
+    assert "error" in call("compare", paper="T001")[0]                 # B has not finished
+    call("reader_write_rows", key=kb, rows=[sec_row(2), sec_row(3)])    # the value, and one row too many
+    call("reader_fix_rows", key=kb, delete=[3])
+    assert call("reader_finish", key=kb, status="done")[0]["errors"] == 0
+    assert rows_of(project, "B")[0] == row(1)
+
+    out = call("compare", paper="T001")[0]
+    assert out["added"] and out["disagreements"] == 0 and out["places_with_added_rows"] == 1
+    its = call("items", paper="T001", include_settled=True)[0]["items"]
+    assert [i["id"] for i in its] == [first["id"]] and its[0]["verdict"] == "A"   # the earlier verdict stays
+    assert call("status")[0]["rows"][0]["stage"] != "settling"
+
+
+def test_added_rows_that_disagree_become_new_items(project):
+    keys = call("pack", paper="T001")[0]
+    call("reader_write_rows", key=keys["key_A"], rows=[row(1)])
+    call("reader_write_rows", key=keys["key_B"], rows=[row(1)])
+    for k in keys.values():
+        call("reader_finish", key=k, status="done")
+    call("compare", paper="T001")
+    assert call("items", paper="T001")[0]["items"] == []
+    ka = call("extend_reading", paper="T001", reader="A", task="every heat capacity", by="Opus")[0]["key_A"]
+    call("reader_write_rows", key=ka, rows=[sec_row(2)])
+    call("reader_finish", key=ka, status="done")
+    out = call("compare", paper="T001")[0]
+    assert out["disagreements"] == 1
+    (it,) = call("items", paper="T001")[0]["items"]
+    assert it["status"] == "only_A" and it["value"] == "101.7"
+    events = [json.loads(x) for x in (project / "ledger.jsonl").read_text(encoding="utf-8").splitlines()]
+    ext = [e for e in events if e["kind"] == "reading_extended"]
+    assert len(ext) == 1 and ext[0]["rows_before"] == 1 and ext[0]["task"] == "every heat capacity"
+
+
+def test_an_earlier_verdict_does_not_cover_a_row_added_at_its_place(project):
+    keys = call("pack", paper="T001")[0]
+    call("reader_write_rows", key=keys["key_A"], rows=[row(1), sec_row(2)])
+    call("reader_write_rows", key=keys["key_B"], rows=[row(1)])
+    for k in keys.values():
+        call("reader_finish", key=k, status="done")
+    call("compare", paper="T001")
+    (first,) = call("items", paper="T001")[0]["items"]
+    call("settle", item=first["id"], verdict="A", cause="reader_slip", basis="p.1 crop", by="Opus")
+    ka = call("extend_reading", paper="T001", reader="A", task="every heat capacity", by="Opus")[0]["key_A"]
+    call("reader_write_rows", key=ka, rows=[sec_row(3)])   # a second row at the place the verdict judged
+    call("reader_finish", key=ka, status="done")
+    assert call("compare", paper="T001")[0]["disagreements"] == 2
+    assert len(call("items", paper="T001")[0]["items"]) == 2   # both lines there are new; the old verdict stays
+
+
+def test_an_extended_reading_keeps_its_compared_misprints(project):
+    keys = call("pack", paper="T001")[0]
+    mp = {"ledger_id": "T001", "location": "p.1", "quote": row(1)["quote"], "what": "candidate"}
+    call("reader_write_rows", key=keys["key_A"], rows=[row(1)])
+    call("reader_write_misprints", key=keys["key_A"], misprints=[mp])
+    call("reader_write_rows", key=keys["key_B"], rows=[row(1)])
+    for k in keys.values():
+        call("reader_finish", key=k, status="done")
+    call("compare", paper="T001")
+    ext = call("extend_reading", paper="T001", reader="A", task="every heat capacity", by="Opus")[0]
+    assert "key_A" in ext, ext
+    ka = ext["key_A"]
+    out = call("reader_write_misprints", key=ka, misprints=[], mode="replace")[0]
+    assert "compared and stay" in json.dumps(out)
+    assert call("reader_write_misprints", key=ka, misprints=[mp])[0]["misprints_in_file"] == 2
+
+
+def test_a_replace_with_nothing_is_refused(project):
+    keys = call("pack", paper="T001")[0]
+    call("reader_write_rows", key=keys["key_A"], rows=[row(1)])
+    out = call("reader_write_rows", key=keys["key_A"], rows=[], mode="replace")[0]
+    assert "would empty the file" in json.dumps(out)
+    assert len(rows_of(project, "A")) == 1

@@ -2,3 +2,7 @@ The oxide thermochemistry profile, rules 1 to 182, written while two independent
 of original papers on oxide thermochemistry for ORCHID (Texas A&M University, 2026). Its rules mostly hold for any
 printed value.
 Rules 183 to 191 (the thermodynamic state of a value) follow ORCHID's contribution schema and were not produced by the refining loop.
+Rules 192 to 214 were written by the refining loop while two readers and a scout read about 50 Fe-Mn-Ga papers on
+magnetism and phase equilibria (Texas A&M University, 2026-12), and are copied verbatim from that project's prompt.
+Rule 198 there replaces an older figure wording of rules 55 and 93; this profile already carries the newer wording of
+those rules and the Figures section, so rule 198 restates them here.

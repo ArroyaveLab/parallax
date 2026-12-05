@@ -114,3 +114,36 @@ def test_every_event_names_who_did_it(tmp_path):
     lg = Ledger(tmp_path / "ledger.jsonl")
     with pytest.raises(LedgerError, match="without who"):
         lg.record(Kind.LISTED, "P1", "")
+
+
+def _write_notes(args):
+    path, n, who = args
+    lg = Ledger(path)
+    for i in range(n):
+        lg.record(Kind.SETTLED, "P1", f"{who}-{i}", item="P1-002", verdict="A", cause="reader_slip", basis="p.3")
+
+
+def test_many_writers_at_once_lose_no_line(tmp_path):
+    """F080: with about 20 agents writing, one "returned" line never reached the file and the ledger stopped
+    replaying. Eight processes, each holding a ledger loaded before the others wrote, append 25 events each."""
+    from concurrent.futures import ProcessPoolExecutor
+    lg = to_compare(tmp_path)
+    lg.record(Kind.COMPARED, "P1", "parallax", counts={"agreed": 10}, items=ITEMS)
+    before = len((tmp_path / "ledger.jsonl").read_text(encoding="utf-8").splitlines())
+    with ProcessPoolExecutor(8) as pool:
+        list(pool.map(_write_notes, [(tmp_path / "ledger.jsonl", 25, f"w{k}") for k in range(8)]))
+    lines = (tmp_path / "ledger.jsonl").read_text(encoding="utf-8").splitlines()
+    assert len(lines) == before + 200 and all(json.loads(x) for x in lines)
+    assert not (tmp_path / "ledger.jsonl.lock").exists()
+    Ledger(tmp_path / "ledger.jsonl")
+
+
+def test_an_event_is_checked_against_what_others_wrote_since(tmp_path):
+    """A ledger loaded before another holder settled the last item may still file the paper."""
+    lg = to_compare(tmp_path)
+    lg.record(Kind.COMPARED, "P1", "parallax", counts={"agreed": 10}, items=ITEMS)
+    stale = Ledger(tmp_path / "ledger.jsonl")
+    for item in ("P1-002", "P1-005"):
+        lg.record(Kind.SETTLED, "P1", "Opus", item=item, verdict="A", cause="reader_slip", basis="p.3")
+    stale.record(Kind.FILED, "P1", "Opus", output="output/P1.jsonl")
+    assert Ledger(tmp_path / "ledger.jsonl").paper("P1").stage is Stage.CONCLUDED

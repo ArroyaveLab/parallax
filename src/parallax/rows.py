@@ -50,7 +50,8 @@ STATE_KEYS = ("temperature_printed", "pressure_printed", "composition", "phase_c
 # other axis it was read, how, and the reading uncertainty in the row's unit. A digitised reading also keeps the
 # axis calibration and the pixel, so the value can be redone.
 FIGURE_HOW = ("digitised", "by eye")
-FIGURE_TYPES = ("measured", "cited")
+# "other" is a point the paper gives no origin for (no legend, no reference); its note says so.
+FIGURE_TYPES = ("measured", "cited", "other")
 # "Fe-0.95 at. pct Mn", "28.4 %at. Mn": a sample composition written where its phase belongs.
 COMPOSITION_LABEL = re.compile(r"(?i)\d\s*(?:%|at\.?\s*(?:pct|%)|wt\.?|mol\.?\s*%|pct)|^\s*[A-Z][a-z]?\s*-\s*\d")
 TRANSITION_CODES = ("TRANSITION_TEMPERATURE", "INVARIANT_TEMPERATURE")
@@ -169,7 +170,8 @@ def row_problems(r, rec, paper, carried=None):
         out += figure_problems(r)
     figure = value == "figure only" or read   # a quote of a figure is its caption, which does not print the value
     if r.get("quote_unusable"):
-        if not str(r.get("value_printed", "")).strip():
+        # A figure prints no value, so a scan's figure row has only the caption it could not quote.
+        if not figure and not str(r.get("value_printed", "")).strip():
             out.append("quote_unusable without value_printed from the page image")
         if len(str(r["quote_unusable"]).strip()) < 30:
             out.append("quote_unusable needs the reason in words (what the text shows instead)")
@@ -246,8 +248,10 @@ def figure_problems(r):
     if f.get("how") not in FIGURE_HOW:
         out.append(f"figure.how is one of {', '.join(FIGURE_HOW)}")
     if r.get("value_type") not in FIGURE_TYPES:
-        out.append("a figure is read for measured data (this work) or cited data (another work, named in source); "
-                   "a calculated curve is not read")
+        out.append("a figure is read for measured data (this work), cited data (another work, named in source) or "
+                   "other (origin not given by the paper, said in note); a calculated curve is not read")
+    elif r.get("value_type") == "other" and not str(r.get("note", "")).strip():
+        out.append("a figure point of value_type other says in note why its origin is not given")
     value = str(r.get("value", "")).replace("\u2212", "-")
     try:
         v = float(value)
@@ -498,6 +502,21 @@ def table_numbers(n):
 
 
 END_DIGITS, END_ROMAN = r"(?!\d)", r"(?![IVXLivxl\d])"
+TABLE_WORD, FIGURE_WORD = "T(?:able|ABLE|ableau)", "F(?:ig|IG|igure|IGURE)"
+
+
+def points_at(pat, n, text):
+    """Whether text names table or figure n (pat is TABLE_WORD or FIGURE_WORD), in either numeral system."""
+    # A panel letter may follow the number (Fig. 2a), so the number ends where its digits or numerals end.
+    return any(re.search(rf"\b{pat}\s*\.?\s+{alt}{END_DIGITS if alt.isdigit() else END_ROMAN}", text, re.I)
+               for alt in table_numbers(n))
+
+
+def row_places(rows):
+    """What the rows say they point at: location, quantity, property and the figure a reading names."""
+    return " ".join(f"{r.get('location', '')} {r.get('quantity', '')} {r.get('property', '')} "
+                    f"{(r.get('figure') or {}).get('figure', '') if isinstance(r.get('figure'), dict) else ''}"
+                    for r in rows if isinstance(r, dict))
 
 
 def coverage(rows, paper, base):
@@ -506,11 +525,9 @@ def coverage(rows, paper, base):
     caption = lambda word: {m.group(1).upper() for m in re.finditer(rf"\b{word}\s*\.?\s+([0-9]{{1,2}}|[IVX]{{1,5}})\b", text)}
     loc = " ".join(f"{r.get('location', '')} {r.get('quantity', '')}" for r in rows)
     out = []
-    for word, pat in (("table", "T(?:able|ABLE|ableau)"), ("figure", "F(?:ig|IG|igure|IGURE)")):
+    for word, pat in (("table", TABLE_WORD), ("figure", FIGURE_WORD)):
         for n in sorted(caption(pat), key=lambda s: (len(s), s)):
-            # A panel letter may follow the number (Fig. 2a), so the number ends where its digits or numerals end.
-            if not any(re.search(rf"\b{pat}\s*\.?\s+{alt}{END_DIGITS if alt.isdigit() else END_ROMAN}", loc, re.I)
-                       for alt in table_numbers(n)):
+            if not points_at(pat, n, loc):
                 out.append(f"no row points at {word} {n}")
     seen = {page_of(r.get("location")) for r in rows}
     forced = sorted({page_of(r.get("location")) for r in rows if r.get("quote_unusable")} - {None})

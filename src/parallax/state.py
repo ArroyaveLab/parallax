@@ -9,8 +9,11 @@ be read is dropped with a reason. Anything else is open, and `next_action` says 
 """
 from __future__ import annotations
 
+import contextlib
 import copy
 import json
+import os
+import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
@@ -22,6 +25,7 @@ class Kind(str, Enum):
     PACKED = "packed"
     RETURNED = "returned"
     READING_REOPENED = "reading_reopened"
+    READING_EXTENDED = "reading_extended"
     CHECKED = "checked"
     COMPARED = "compared"
     SETTLED = "settled"
@@ -64,6 +68,13 @@ class Decision(str, Enum):
     NOT_RELEVANT = "not_relevant"
     UNSURE = "unsure"            # stays open
     NOT_COVERED = "not_covered"  # a candidate the filter matched to a pair row is not really that row's value
+
+
+class MatchKind(str, Enum):
+    """How the filter linked a scout candidate to pair rows, shown with the link so the user sees how strong it is."""
+    QUOTE = "by_quote_and_number"
+    PAGE_NUMBERS = "by_page_and_numbers"   # no quote agrees; the page's rows hold every number of the value
+    FIGURE = "by_figure_reading"
 
 
 class Stage(str, Enum):
@@ -119,6 +130,7 @@ class Candidate:
     prop: str
     value: str
     covered_by: list[str] = field(default_factory=list)
+    match_kind: str = ""             # a MatchKind value; empty when open, and for links filtered before it existed
     decision: Decision | None = None
     reason: str = ""
     user_words: str = ""
@@ -156,6 +168,12 @@ class Paper:
     scout_returned: str | None = None   # done | partial
     scout_errors: int | None = None
     candidates: dict[str, Candidate] | None = None   # None until the filter has run
+    # reader -> rows it had at the comparison, for a compared reading reopened to add rows only; cleared when the
+    # added rows are compared
+    extending: dict[Reader, int] = field(default_factory=dict)
+    # reader (A, B, or "S" for the scout) -> what the reviewer asked it to read when its reading was last reopened;
+    # its brief shows this
+    reopen_task: dict[Reader | str, str] = field(default_factory=dict)
 
     @property
     def scout_pending(self) -> bool:
@@ -172,6 +190,12 @@ class Paper:
                 return Stage.LEARNING
             cands = (self.candidates or {}).values()
             return Stage.CONCLUDED if all(not c.open and c.learned for c in cands) else Stage.DECIDING
+        if self.compared is not None and self.extending:
+            if any(r not in self.returned for r in self.extending):
+                return Stage.READING
+            if any(self.checked.get(r) != 0 for r in self.extending):
+                return Stage.CHECKING
+            return Stage.READY_TO_COMPARE
         if self.compared is not None:
             if not all(i.settled for i in self.items.values()):
                 return Stage.SETTLING
@@ -185,6 +209,14 @@ class Paper:
         return Stage.PACKED if self.packed else Stage.LISTED
 
     def next_action(self) -> str:
+        action = self._next_action()
+        # A partial scout is reopened, never filtered; before its stage comes, it is said beside the pair's next step.
+        early = self.stage not in (Stage.SCOUTING, Stage.DROPPED)
+        if self.scout_returned == "partial" and self.candidates is None and early:
+            return f"{action}; {SCOUT_PARTIAL}"
+        return action
+
+    def _next_action(self) -> str:
         s = self.stage
 
         def missing(d):
@@ -210,6 +242,8 @@ class Paper:
             n = sum(not i.settled for i in self.items.values())
             return f"settle {n} disagreements on the page image"
         if s is Stage.SCOUTING:
+            if self.scout_returned == "partial":
+                return SCOUT_PARTIAL
             if self.scout_returned is None:
                 return "waiting for the scout"
             return "filter the scout's candidates against the pair's rows"
@@ -231,8 +265,38 @@ class Paper:
         return ""
 
 
+SCOUT_PARTIAL = "reopen the scout (partial reading; no volume limit, it reads to the end)"
+
+
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+@contextlib.contextmanager
+def _locked(path: Path, wait: float = 60.0):
+    """One writer at a time, across processes: an exclusive lock file next to the ledger."""
+    lock = path.with_name(path.name + ".lock")
+    deadline = time.monotonic() + wait
+    while True:
+        try:
+            fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            break
+        except (FileExistsError, PermissionError):   # Windows: a lock being removed is PermissionError
+            # A lock left by a process that died is older than any write takes.
+            with contextlib.suppress(OSError):
+                if time.time() - lock.stat().st_mtime > wait:
+                    lock.unlink()
+                    continue
+            if time.monotonic() > deadline:
+                raise LedgerError(f"{lock.name} is held; another writer did not finish") from None
+            time.sleep(0.02)
+    try:
+        os.write(fd, str(os.getpid()).encode())
+        os.close(fd)
+        yield
+    finally:
+        with contextlib.suppress(OSError):
+            lock.unlink()
 
 
 class Ledger:
@@ -241,6 +305,10 @@ class Ledger:
     def __init__(self, path: Path):
         self.path = Path(path)
         self.papers: dict[str, Paper] = {}
+        self._replay()
+
+    def _replay(self) -> None:
+        self.papers = {}
         if self.path.exists():
             for n, line in enumerate(self.path.read_text(encoding="utf-8").splitlines(), 1):
                 if line.strip():
@@ -250,11 +318,17 @@ class Ledger:
                         raise LedgerError(f"{self.path.name}:{n} {e}") from None
 
     def record(self, kind: Kind, paper: str, by: str, **data) -> dict:
+        # Many agents write at once (femnga batch, F080: a "returned" line was lost). Under the lock the ledger is
+        # read again, so the event is checked against every event written since this one was loaded.
         event = {"time": _now(), "kind": Kind(kind).value, "paper": paper, "by": by, **data}
-        self._apply(event)
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        with self.path.open("a", encoding="utf-8", newline="\n") as f:
-            f.write(json.dumps(event, ensure_ascii=False) + "\n")
+        with _locked(self.path):
+            self._replay()
+            self._apply(event)
+            with self.path.open("a", encoding="utf-8", newline="\n") as f:
+                f.write(json.dumps(event, ensure_ascii=False) + "\n")
+                f.flush()
+                os.fsync(f.fileno())
         return event
 
     def allowed(self, kind: Kind, paper: str, by: str, **data) -> None:
@@ -295,6 +369,7 @@ class Ledger:
             # A new packet is a new reading: the reader's earlier one (kept in packets/<paper>/superseded/) is done.
             p.returned.pop(r, None)
             p.checked.pop(r, None)
+            p.reopen_task.pop(r, None)
         elif kind is Kind.RETURNED:
             r = Reader(e["reader"])
             if r not in p.packed:
@@ -302,6 +377,19 @@ class Ledger:
             if e.get("status") not in ("done", "partial"):
                 raise LedgerError("returned status must be done or partial")
             p.returned[r] = e["status"]
+        elif kind is Kind.READING_REOPENED and e.get("reader") == "S":
+            # The scout goes on with its own reading, rows kept. Its candidates are filtered again afterwards, so a
+            # filtering already made is set aside; once the user has decided a candidate the scout stays as it is.
+            if p.scout_packed is None:
+                raise LedgerError(f"the scout of {pid} is not packed; there is nothing to reopen")
+            if p.candidates is not None and any(c.decision for c in p.candidates.values()):
+                raise LedgerError(f"{pid} has scout candidates the user decided; the scout can no longer be reopened")
+            _need(e, "reason")
+            p.scout_returned = p.scout_errors = p.candidates = None
+            if str(e.get("task") or "").strip():
+                p.reopen_task["S"] = e["task"]
+            else:
+                p.reopen_task.pop("S", None)
         elif kind is Kind.READING_REOPENED:
             # The same reader goes on with its own reading (fix rows, read what it left); the comparison has not
             # seen it yet, so neither reading has been shown against the other. A reading that never finished
@@ -314,11 +402,41 @@ class Ledger:
             _need(e, "reason")
             p.returned.pop(r, None)
             p.checked.pop(r, None)
+            # The task of the last reopening is the one in force; a reopening without one (fix what the check names)
+            # must not show the reader an older task again.
+            if str(e.get("task") or "").strip():
+                p.reopen_task[r] = e["task"]
+            else:
+                p.reopen_task.pop(r, None)
+        elif kind is Kind.READING_EXTENDED:
+            # After the comparison a reader may only add rows (what a rule written since asks for, or a figure read in
+            # part): the rows the comparison saw stay as they are, and only what is added is compared next.
+            r = Reader(e["reader"])
+            if p.compared is None:
+                raise LedgerError(f"{pid} is not compared yet; reopen_reading lets the reader go on")
+            if r not in p.packed:
+                raise LedgerError(f"reader {r.value} of {pid} is not packed; there is nothing to extend")
+            # Extending again before the reader returned gives it a new key (its agent stopped with its session); the
+            # rows it added stay and still count from the same rows_before.
+            _need(e, "task")
+            p.extending.setdefault(r, int(_need(e, "rows_before")))
+            p.returned.pop(r, None)
+            p.checked.pop(r, None)
         elif kind is Kind.CHECKED:
             r = Reader(e["reader"])
             if r not in p.returned:
                 raise LedgerError(f"reader {r.value} of {pid} checked before it returned")
             p.checked[r] = int(e["errors"])
+        elif kind is Kind.COMPARED and e.get("added"):
+            if not p.extending or p.stage is not Stage.READY_TO_COMPARE:
+                raise LedgerError(f"{pid}: no added rows ready to compare ({p.next_action()})")
+            new = {i["id"]: Item(i["id"], i["status"], i["page"], i["value"], value_b=i.get("value_b", ""))
+                   for i in e.get("items", [])}
+            if clash := set(new) & set(p.items):
+                raise LedgerError(f"{pid}: added disagreements reuse ids {sorted(clash)[:3]}")
+            p.items.update(new)
+            p.compared = _need(e, "counts")
+            p.extending = {}
         elif kind is Kind.COMPARED:
             if p.stage is not Stage.READY_TO_COMPARE and p.compared is None:
                 raise LedgerError(f"{pid} compared at stage {p.stage.value}; both readers must pass the check")
@@ -358,6 +476,7 @@ class Ledger:
                 raise LedgerError(f"{pid} has decided scout candidates; the scout can no longer be replaced")
             p.scout_packed = _need(e, "prompt_version")
             p.scout_returned = p.scout_errors = p.candidates = None
+            p.reopen_task.pop("S", None)
         elif kind is Kind.SCOUT_RETURNED:
             if p.scout_packed is None:
                 raise LedgerError(f"the scout of {pid} returned without being packed")
@@ -373,7 +492,7 @@ class Ledger:
                 raise LedgerError(f"{pid} has decided scout candidates; reopen them before filtering again")
             p.candidates = {c["id"]: Candidate(c["id"], str(c.get("page", "")), c.get("material", ""),
                                                c.get("property", ""), c.get("value", ""),
-                                               list(c.get("covered_by", [])))
+                                               list(c.get("covered_by", [])), str(c.get("match_kind", "")))
                             for c in e.get("candidates", [])}
         elif kind is Kind.CANDIDATE_DECIDED:
             c = _candidate(p, e)
@@ -388,7 +507,7 @@ class Ledger:
             if d is not Decision.RELEVANT or c.decision is not Decision.RELEVANT:
                 c.rule, c.rule_declined = None, False
             if d is Decision.NOT_COVERED:
-                c.covered_by, c.decision = [], None
+                c.covered_by, c.match_kind, c.decision = [], "", None
             else:
                 c.decision = d
             c.reason, c.user_words = e.get("reason", ""), e["user_words"]

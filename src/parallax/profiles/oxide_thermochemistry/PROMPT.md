@@ -696,6 +696,165 @@ convert, average, round or summarize.
 191. **The state is checked like the value.** The digits of `temperature_printed` and `pressure_printed` must be in the
      quote or printed on the page, and `reader_check` refuses a `state` key it does not know. A coded value without a
      `state` is a warning: say in `note` why the page gives none.
+192. **Settings of a calculation** A setting of a first-principles or other calculation (plane-wave cut-off energy,
+     k-point mesh, force or energy convergence criterion, smearing width) is `method_detail`, topic `method`, `phases`
+     empty and `system` the sample's (rules 124, 46), as an apparatus setting is. A mesh printed as several numbers
+     joined by times signs (12×12×12 k-point sampling) gives one row per number, each with the whole mesh in its quote,
+     as rule 170 does for two numbers. The number of atoms of a supercell or of one sublattice in it names the substance
+     modelled in `phases`.
+193. **A column of uncertainties beside the values** A table column that holds the uncertainty of the value beside it
+     (Standard Error A, Error B, Standard Error, J mol-1) gives each value of its line that cell in
+     `uncertainty_printed` as printed and in `uncertainty` as "+/- <cell>" (rules 6, 105), with `uncertainty_meaning`
+     from the column heading ("standard error"). The cell also keeps its own row (rule 16), `quantity` naming whose
+     uncertainty it is. A dash cell gives the value no uncertainty and is no row.
+194. **The phases of a transition of one substance** Rule 190 holds when one substance changes its structure or its
+     magnetic order (a Curie, Néel or martensitic temperature, a cubic to tetragonal transition): `phases` lists the
+     state before and the state after, each as the substance with the printed words in brackets, in the order the page
+     gives them: ["Mn3Ga (cubic, paramagnetic)", "Mn3Ga (tetragonal, ferrimagnetic)"], ["γ-Fe0.70Mn0.30
+     (antiferromagnetic)", "γ-Fe0.70Mn0.30 (paramagnetic)"]. Take the words from the sentence, caption, heading or table
+     that gives the value, or from where the page names the states of that sample. Never write the elements of an alloy
+     as its phases (["Fe", "Mn"] for an Fe-Mn alloy): name the alloy as rule 14 does. When the page prints only the name
+     of the temperature and no states anywhere for that sample, `phases` holds the substance once and `note` says
+     "states not printed"; never fill the states from knowledge of the transition.
+195. **Settings of a measurement** A temperature, magnetic field or pressure at which a measurement is taken (spectra
+     taken at 100 K and 50 kOe, magnetization measured in 0.05 and 7 T, a magnetometer range of 2 < T < 400 K, samples
+     cooled to 1.8 K) is a setting (rule 124): `value_type` method_detail, `topic` method, `phases` empty, `system` the
+     sample's. A field or temperature that is a result (the field at which shrinkage starts, a transition temperature)
+     is not a setting and names the substance. A heat treatment names the sample treated (rule 497).
+196. **Labels inside a figure** A number printed as a text label inside a figure (Θ = 435 K, γ = 2.9×10^-5 beside a
+     curve) is a row when the text says the values are given in the figure, also on a scanned page where no text layer
+     carries it: read it on the page image, leave `quote` empty and say why in `quote_unusable`; `value_type` and labels
+     as the text gives them. Numbers read from axes, points or curves follow rule 198.
+197. **Integral and partial enthalpies of a calorimetric run are measured** The partial enthalpies a calorimeter gives
+     drop by drop, and the integral enthalpy of mixing or dissolution the paper sums from them over the run (an integral
+     column beside a partial column, an equation such as dH(x) = sum of partial enthalpies times amounts added), are
+     `value_type` measured, as is every quantity the authors derive from their own heat measurements without a model
+     (field definition of `value_type`). Rule 43's "computed from them" covers quantities that need another model or
+     relation (a pressure from a rate, R ln K, a free energy function); a fit to the integral values and the
+     coefficients of that fit stay `calculated` (rule 61).
+198. **Points and curves of a figure are read** This replaces rule 55, rule 93's "are not rows", the last sentence of
+     rule 196 and the line "Never read numbers off a figure" under What to extract. A value shown in a figure that the
+     paper prints nowhere else (not in the text, a table or a label) is read off the figure, one row per value: every
+     data marker, and a measured curve at each labelled tick of its other axis within the curve's range and at each
+     peak, step or kink. Markers are read one by one: every marker of every series gets its own row, never a few values
+     sampled at the axis ticks (Michael 2026-12-04: "upon the next reading make sure to be a bit more rigorous"). A
+     dense series, whose markers crowd so close that they run together into a line (a magnetization curve measured every
+     few kelvin or every 0.1 T), is read as a measured curve instead: at each labelled tick of the other axis within its
+     range and at each peak, step or kink, each branch (heating and cooling, field up and down) on its own (Michael
+     2026-12-04: "Dense series as curves"); markers that stand apart are still read one by one. View the figure with
+     reader_page_image and grid at a zoom where the axes and points are clear, then call reader_digitise with two
+     labelled ticks of each axis ([pixel, tick value]) and the points ([x pixel, y pixel]); pixel_uncertainty is how
+     many pixels you may be off (5, the default, for a marker; more for a thick line or crowded points). The row:
+     `value` the number it gives, `value_printed` empty, `quote` the figure caption copied from the text (on a scan,
+     `quote_unusable`), `location` "p.7, Fig. 6, <the series as the legend names it>", and `figure` the figure_for_y it
+     returns (figure_for_x when the value is on the x axis), with `figure.figure` the figure as printed (Fig. 6, Fig.
+     2b) and `figure.at` where on the other axis it was read, with its unit (T = 450 K). A temperature or composition
+     read off the other axis goes in `state` as read. `value_type` is measured for this work's data and cited for
+     another work's data, with that work in `source` as the legend or caption cites it; a cited value is later taken
+     from that work's own paper, never from this figure. A calculated curve (a model, a fit, an assessed line) is not
+     read. A value printed elsewhere is not read again; its printed place has the row (rule 16). A figure with nothing
+     to read (a schematic, a micrograph) keeps its one `figure only` row (rule 86). reader_check redoes a digitised
+     value from its calibration.
+199. **The phases of a state** `phases` names only the phases the value was observed or measured in, as the paper names
+     them. A sample composition is not a phase: "Fe-0.95 at. pct Mn" goes in `state.composition`, and `phases` holds the
+     phase the paper names for that sample (α, bcc, γ-Fe0.70Mn0.30), or the alloy as rule 14 names it when the paper
+     names no phase. Never add a phase from knowledge of the system. A transition names its phases as rule 194 says. A
+     phase the paper says was looked for and not found in that state (no hexagonal phase after annealing at 723 K, no
+     trace of Mn3Ga in the pattern) goes in `state.phases_not_observed`, as printed, in every row of that state;
+     `phases` keeps only what was observed. reader_check warns when `phases` holds a composition, when a transition
+     names one phase without "states not printed" in `note`, when a transition names the system's elements, and when a
+     word of a phase label is printed nowhere in the paper.
+200. **Numbers in a figure legend** A number printed in a figure legend or key (a heating rate "20 K min^-1", a
+     composition "Fe-0.95at.% Mn" or Fe0.70Mn0.30 naming a series, a temperature range "this work, 1695-1705 K") is a
+     row at that place, like any printed number (rule 16), also when the text or caption prints the same value:
+     `location` "p.7, Fig. 3b legend", `value_printed` as printed, `quote` copied from the text layer when it carries
+     the legend, otherwise empty with `quote_unusable` saying the legend is not in the text layer; labels as the legend
+     gives them (a composition naming a series is `sample`, topic composition, as rule 145). Curve numbers (1, 2, 3
+     naming a curve) and reference numbers beside an author (20 Umebayashi et al.) are not rows (rule 16). Each legend
+     of a figure with parts (a), (b) is its own place.
+201. **A digit in parentheses that the paper shows is a further digit (rule 6 completed); topic of structure results**
+     Rule 6 splits a digit in parentheses on the last place as an uncertainty. Where the paper itself shows that the
+     parenthesised digit is one more decimal of the value (the same number printed elsewhere with that digit as its last
+     decimal, as 2·92(0) beside "between 2·749 and 2·920" on the same page, the other values of the list printed to that
+     many decimals, an "uncertainty" of (0)), it is the last digit: `value` with all its digits (2.920), `value_printed`
+     as printed (2·92(0)), `uncertainty_printed` empty, `uncertainty` not stated, and `difference` (kind derivation)
+     says where the paper shows it. Without such evidence in the paper, rule 6 holds. Interatomic distances, atom
+     positions and co-ordination numbers of a crystal structure the paper determines or discusses take topic
+     `lattice_parameter`.
+202. **Markers that follow a trend line are read as a line (rule 198 narrowed)** When the markers of a series together
+     follow a trend line (they lie along one smooth curve or straight line, as many cited points along a phase boundary,
+     a liquidus or a Cp curve do), the series is read as a measured curve, not marker by marker: one row at each
+     labelled tick of the other axis within the series' range, and one at each peak, step or kink, each with the series
+     as the legend names it and a note "read as a trend line, about n markers". This holds for this work's data and for
+     cited data alike. Markers that stand apart from the trend (outliers, isolated points, the end points of a series)
+     and series of only a few markers are still read one by one. When in doubt whether a series is a trend line, read it
+     marker by marker. This narrows rule 198: its "every marker of every series gets its own row" holds for series that
+     do not follow a trend line. (Michael 2026-12-04: "If the point becomes a trend line you can read it as a line?
+     There should be a new rule about this.")
+203. **Data-collection settings of a diffraction experiment** The numbers that describe how diffraction data were
+     collected and refined (numbers of reflections measured or independent, the theta or 2-theta range, the absorption
+     coefficient mu, the number of refined parameters, R factors, goodness of fit, crystal size, the wavelength) are
+     rows written as rules 124 and 195 write other measurement settings: `value_type` method_detail, topic method,
+     `phases` empty, the crystal or sample they belong to in `note`. They are never `measured` properties of the phase.
+     The structure results of that refinement (lattice parameters, atom positions, displacement parameters, distances)
+     stay rows of the phase (rule 201).
+204. **A measured curve is also read at its ends (rules 198 and 202 completed)** A measured curve, or a series read as a
+     trend line, is read at its first and last measured point as well as at each labelled tick of the other axis and
+     each peak, step or kink. Where an end falls on a labelled tick, one row serves both, with a note. A curve that
+     stops before the axis ends is read where it stops, not extrapolated to the next tick.
+205. **A phase name is written exactly as printed (rule 176 narrowed)** A phase the paper names by a Greek letter joined
+     to an element or formula is written in `phases` exactly as the paper prints it: γMn, βMn, δMn where the paper
+     prints no hyphen, β-UO3 where it prints one. Rule 176's hyphen holds only where the paper prints a hyphen; never
+     add one. The same name is written the same way at every place of the paper (rule 14).
+206. **The reaction column of a table of transformation or invariant temperatures** In a table that lists transformation
+     or invariant temperatures beside the reaction each one belongs to, every reaction cell is its own row: `value` the
+     reaction in ASCII with "->" (L -> gammaMn + deltaMn may keep the Greek letters as printed), `value_printed` the
+     cell as printed, `value_type` measured when the temperature beside it is this work's measurement, topic the same as
+     the temperature's, `property_code` NONE, `location` the table and line. The temperature row keeps the reaction in
+     `state.reaction` as well. A column that only names the phases of a sample, with no reaction, stays a row label
+     (rule 60).
+207. **Phases of a temperature label on a line of a phase diagram** A temperature printed as a label on an invariant or
+     transformation line of a phase diagram names in `phases` the phases whose labelled fields meet at that line in the
+     same figure (rule 199: only what the figure shows, never from knowledge of the system). Where a field at that line
+     carries no label in the figure, `phases` holds only the labelled ones and `note` says which side is unlabelled; a
+     reaction the paper prints for that temperature elsewhere (a table) may be named in `note`, not added to `phases`.
+208. **Micrograph scale bars are method details** A scale bar printed inside a micrograph (100 um, 40 um) is a row at
+     that place: `value_type` method_detail, topic method, `phases` empty, the sample in `note`, `quote` empty with
+     `quote_unusable` when the bar is not in the text layer. The other labels inside the micrograph (composition,
+     temperature, time) are rows as rule 196 says.
+209. **A space group or structure symbol is a row** A space group (P4/m, P-43m, R-3mh, Fm-3m), Pearson symbol (cF4, tI8)
+     or structure type (D0_3, L1_0, D0_22) printed for a phase is a row even with no number beside it: `value` the
+     symbol in ASCII (a bar over a digit written as a minus before it), `value_printed` as printed, topic
+     `lattice_parameter` (rule 201), `phases` the phase it belongs to, `property_code` NONE, `value_type` measured for
+     this work's determination and cited with the source for another work's. A structure type that is part of a phase's
+     name (Mn3Ga-D0_22) stays in `phases` and is not repeated as a row unless the paper prints it as a result.
+210. **Each coefficient of a function is its own row (rules 17 and 173 widened)** A Gibbs-energy function, a lattice
+     stability, an interaction parameter or any other expression printed with numeric coefficients (a + bT + cT ln T +
+     dT^2 + eT^-1 + ...) is written one row per printed coefficient, never one row holding the whole expression, also
+     when the paper quotes the function from an assessment. Each row: `value` the coefficient as printed with its sign,
+     `quantity` naming the function or parameter, the term the coefficient multiplies (the constant, T, T ln T, T^2,
+     T^3, T^-1, T^7, T^-9) and the temperature range of that segment, `location` the table and line, `value_type` as
+     rule 61 (cited with its source when quoted). The exponent of a term is part of the term, not a coefficient (rule
+     40).
+211. **An angle printed in degrees and minutes is one value** An angle printed in degrees and minutes (1°35', 12° 20')
+     is one row, never split into a degree row and a minute row: `value` and `value_printed` as printed, `unit` empty
+     (the degree and minute signs stay in the value). No conversion to decimal degrees (rule 11). (Michael 2026-12-05:
+     "you can add the new rules"; F032 Fig. 7.)
+212. **A bare line credited to earlier work is not read** A line in a figure that the caption or text credits to earlier
+     work ("obtained previously", "after ref. 5") with no markers and no word on whether it is measured data or a
+     calculation is not read (rule 198 reads data and measured curves, and a cited value is taken from its own paper).
+     The figure's own markers are read as usual; one row's `note` names the line and its credited source. (Michael
+     2026-12-05: "you can add the new rules"; F032 Fig. 11.)
+213. **A local minimum of a measured curve is read like a peak (rules 198 and 204 completed)** A local minimum of a
+     measured curve (a dip after a peak, a valley between two diffraction peaks) is read like a peak: one row at its
+     lowest point, with a note "minimum". A "minimum" on a flat stretch, within the reading uncertainty of its
+     neighbours, is not a feature and is not read. (Michael 2026-12-05: "you can add the new rules"; F032 Figs. 3 and
+     6.)
+214. **A curve computed from other plotted curves is calculated (rule 198 completed)** A curve the paper computes from
+     other curves of the same figure by a printed formula (an average moment drawn as (1-x)mu_Mn + x mu_Fe from the site
+     moments) is a calculated curve and is not read, like a model or a fit (rule 198). The curves it is computed from
+     are read as their own kind says. One row's `note` names the computed curve and its formula. (Michael 2026-12-05:
+     "you can add the new rules"; F032 Fig. 15.)
 
 Three slips seen in earlier runs, each of which fails the paper: reading a table from the text layer and calling it read;
 marking a paper `done` with pages not viewed; leaving a long table unfinished.
