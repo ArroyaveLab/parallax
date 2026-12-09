@@ -362,7 +362,7 @@ Next:
 ## Citation and license
 
 Code is under the MIT license (`LICENSE`). The bundled prompt, the example rows and the outputs of the walkthrough
-notebook are data, released under CC BY 4.0. Version 0.1.0 is archived on Zenodo, and `CITATION.cff` gives the same
+notebook are data, released under CC BY 4.0. Both are copyright 2026 Michael E. Bustamante and Raymundo Arróyave. Version 0.1.0 is archived on Zenodo, and `CITATION.cff` gives the same
 citation (GitHub's "Cite this repository" button):
 
 > Bustamante, M. E., & Arroyave, R. (2026). parallax: two independent readers and a reviewer for extracting printed

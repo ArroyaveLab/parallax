@@ -8,7 +8,7 @@ version = "0.6.2"
 description = "Two independent readers and a reviewer for extracting measured values from papers, plus a scout that finds values nobody asked for, tracked to conclusion."
 readme = "README.md"
 requires-python = ">=3.10"
-authors = [{ name = "Michael E. Bustamante" }]
+authors = [{ name = "Michael E. Bustamante" }, { name = "Raymundo Arróyave" }]
 license = { text = "MIT" }
 keywords = ["data extraction", "scientific literature", "thermochemistry", "CALPHAD", "MCP"]
 # pymupdf from pip, not conda-forge: on Windows with Smart App Control the conda build's DLL can be blocked.
