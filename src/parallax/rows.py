@@ -80,6 +80,37 @@ LABEL_CELL = re.compile(r";\s*(?:Δ|d|D)H[^;]*$")
 MAX_PIECES, MIN_PIECE, MIN_LAST, MAX_SPAN = 6, 8, 4, 4000
 
 
+# The order of work (Michael, 2026-12-07): 1 what an assessment needs, settled before anything else; 2 material
+# properties that cross-check thermodynamic results; 3 adjacent information, still read, sorted last.
+ASSESSMENT_TOPICS = ("phase_formation", "phase_boundary", "miscibility_gap", "transformation", "ordering", "melting",
+                     "enthalpy_of_formation", "enthalpy_increment", "heat_capacity", "entropy", "activity_or_vapor",
+                     "solution_enthalpy", "gibbs_energy", "solubility")
+CROSS_CHECK_TOPICS = ("lattice_parameter", "density_or_microstructure", "mechanical", "thermal_expansion")
+CROSS_CHECK_CODES = ("LATTICE_A", "LATTICE_B", "LATTICE_C", "LATTICE_ALPHA", "LATTICE_BETA", "LATTICE_GAMMA",
+                     "MOLAR_VOLUME", "BULK_MODULUS")
+# Inside the cross-check topics these are adjacent information, not a check on a thermodynamic result.
+ADJACENT_WORDS = re.compile(r"(?i)hardness|grain|toughness|strength|porosity|particle size|crystallite")
+SETTINGS_TYPES = ("sample", "method_detail")
+
+
+def priority(r):
+    """Michael's order of work for one row. Decided from the reader's own labels, so the two readers never have to
+    agree on it and settled files from before the tiers get one too."""
+    if r.get("value_type") in SETTINGS_TYPES:
+        return 3
+    code = r.get("property_code")
+    if code in CROSS_CHECK_CODES:
+        return 2
+    if code not in (None, "", "NONE"):
+        return 1
+    topic = r.get("topic")
+    if topic in ASSESSMENT_TOPICS:
+        return 1
+    if topic in CROSS_CHECK_TOPICS:
+        return 3 if ADJACENT_WORDS.search(str(r.get("quantity", ""))) else 2
+    return 3
+
+
 def letters(s):
     idx = [i for i, c in enumerate(s) if c.isalpha() and c.isascii()]
     return "".join(s[i].lower() for i in idx), idx

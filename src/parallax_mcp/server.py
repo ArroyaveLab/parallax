@@ -36,7 +36,9 @@ INSTRUCTIONS = (
     "copied. Reader tools (reader_*) need the key "
     "of one packet and touch only that packet. Reviewer tools: status, add_paper, pack (returns one key per reader), "
     "compare, label_diff, items, misprints, show_item, show_items, settle, settle_many, reopen, file_paper, drop. "
-    "The refining "
+    "Order of work: items lists priority 1 (the values an assessment needs) first, then 2 "
+    "(properties that cross-check them), then 3 (the rest); settle every priority 1 item of a paper before "
+    "any other. The refining "
     "loop: every disagreement settled as rule_unclear gets add_rule (or rule_outcome declined) "
     "before the next paper is packed; amend_rule corrects or withdraws one; get_prompt before writing a rule; "
     "scoreboard shows disagreement per prompt version; report writes a page for the user. "
@@ -550,17 +552,24 @@ def misprints(paper: str) -> dict:
 
 
 def items(paper: str, include_settled: bool = False) -> dict:
-    """The disagreements of a paper: id, page, printed number, kind, and verdict once settled."""
+    """The disagreements of a paper: id, priority, page, printed number, kind, and verdict once settled. They come
+    in the order of work: priority 1 (what an assessment needs) first, then 2 (properties that cross-check it), then
+    3 (the rest). settle refuses a priority 2 or 3 item while a priority 1 item of the paper is open."""
     def run():
         p = _project()
-        pp = p.ledger.paper(paper)
-        return {"paper": paper, "stage": pp.stage.value, "items": [
-            {"id": i.id, "page": i.page, "value": i.value, **({"value_B": i.value_b} if i.value_b else {}),
+        pp, pri = p.ledger.paper(paper), p.item_priorities(paper)
+        return {"paper": paper, "stage": pp.stage.value,
+                "open_by_priority": {str(n): sum(1 for i in pp.items.values() if pri[i.id] == n and not i.settled)
+                                     for n in (1, 2, 3)},
+                "items": [
+            {"id": i.id, "priority": pri[i.id], "page": i.page, "value": i.value,
+             **({"value_B": i.value_b} if i.value_b else {}),
              "status": i.status,
              "verdict": i.verdict.value if i.verdict else None, "cause": i.cause.value if i.cause else None,
              "rule": i.rule, **({"previous": i.previous} if i.previous else {}),
              **({"changed_after_filing": True} if i.changed_after_filing else {})}
-            for i in pp.items.values() if include_settled or not i.settled or not i.learned],
+            for i in sorted(pp.items.values(), key=lambda i: (pri[i.id], i.id))
+            if include_settled or not i.settled or not i.learned],
             **({"stale_output": pp.stale_output} if pp.stale_output else {}),
             **(_misprint_note(p, paper) if pp.compared is not None else {})}
     return _call(run)
@@ -625,6 +634,7 @@ def settle_many(items: list[str], verdict: Literal["A", "B", "both", "neither"],
         if not items or len(set(items)) != len(items):
             raise pj.ProjectError("give each item once")
         p = _project()
+        p.priority_gate(items)
         for item in items:
             p.ledger.allowed(Kind.SETTLED, item.rsplit("-", 1)[0], by, item=item, verdict=verdict, cause=cause,
                              basis=basis, note=note)
@@ -648,6 +658,7 @@ def settle(item: str, verdict: Literal["A", "B", "both", "neither"],
     def run():
         Verdict(verdict), Cause(cause)
         p = _project()
+        p.priority_gate([item])
         p.ledger.record(Kind.SETTLED, item.rsplit("-", 1)[0], by, item=item, verdict=verdict, cause=cause,
                         basis=basis, note=note)
         pp = p.ledger.paper(item.rsplit("-", 1)[0])

@@ -713,7 +713,7 @@ class Extraction:
         self.ledger.allowed(Kind.COMPARED, paper, "parallax", counts={"pending": 1})
         counts, items = cmp.compare_paper(paper, a.output, b.output, self.root / "readings")
         self.ledger.record(Kind.COMPARED, paper, "parallax", counts=counts, items=items)
-        return {"counts": counts, "disagreements": len(items)}
+        return {"counts": counts, "disagreements": len(items), "by_priority": self._by_priority(paper)}
 
     def _compare_added(self, paper: str, a: Packet, b: Packet) -> dict:
         """Compare again after rows were added. Rows pair within a place (page and printed number), so only the
@@ -746,7 +746,7 @@ class Extraction:
         self.ledger.record(Kind.COMPARED, paper, "parallax", counts=counts, items=new, added=True,
                            places=sorted(f"p.{pg} {v}" for pg, v in touched))
         return {"counts": counts, "disagreements": len(new), "added": True, "places_with_added_rows": len(touched),
-                "earlier_items_elsewhere": kept}
+                "earlier_items_elsewhere": kept, "by_priority": self._by_priority(paper)}
 
     # ------------------------------------------------------------ the scout and the user's decisions
     def scout_rows(self, paper: str) -> list[dict]:
@@ -833,6 +833,39 @@ class Extraction:
         return {"decided": len(ids), "decision": decision,
                 "stages": {x: self.ledger.paper(x).stage.value for x in papers},
                 "next": {x: self.ledger.paper(x).next_action() for x in papers}}
+
+    def item_priorities(self, paper: str) -> dict[str, int]:
+        """The priority of each disagreement of a paper: the highest one among the rows of either reader at its
+        place (1 an assessment value, 2 a cross-check property, 3 the rest). A place with no row found counts as 1,
+        so it is looked at first."""
+        best: dict[tuple[str, str, str], int] = {}
+        for r in ("A", "B"):
+            out = self.packet(paper, r).output
+            for row in _jsonl(out) if out.exists() else []:
+                vr = cmp.value_rows_from([row], paper)[0]
+                k = (r, vr["pdf_page"], cmp.first_number(vr["value_printed"]))
+                best[k] = min(best.get(k, 3), checker.priority(row))
+        res = {}
+        for it in self.ledger.paper(paper).items.values():
+            found = [best[k] for k in (("A", it.page, it.value), ("B", it.page, it.value_b or it.value)) if k in best]
+            res[it.id] = min(found, default=1)
+        return res
+
+    def priority_gate(self, items: list[str]) -> None:
+        """Assessment values first (Michael, 2026-12-07): a disagreement of priority 2 or 3 is not settled while one
+        of priority 1 in the same paper is open. A second look at a settled item is always allowed."""
+        for paper in sorted({i.rsplit("-", 1)[0] for i in items}):
+            pp, pri = self.ledger.paper(paper), self.item_priorities(paper)
+            later = [i for i in items if i in pp.items and not pp.items[i].settled and pri[i] > 1]
+            first = sorted(i for i, it in pp.items.items() if pri[i] == 1 and not it.settled and i not in items)
+            if later and first:
+                raise ProjectError(f"{paper}: settle the priority 1 disagreements first ({len(first)} open: "
+                                   f"{', '.join(first[:8])}{' ...' if len(first) > 8 else ''}); {later[0]} is "
+                                   f"priority {pri[later[0]]}")
+
+    def _by_priority(self, paper: str) -> dict[str, int]:
+        pri, pp = self.item_priorities(paper), self.ledger.paper(paper)
+        return {str(n): sum(1 for i, v in pri.items() if v == n and not pp.items[i].settled) for n in (1, 2, 3)}
 
     def item_rows(self, item_id: str) -> dict:
         """The rows of both readers behind one disagreement: same page, same first printed number."""

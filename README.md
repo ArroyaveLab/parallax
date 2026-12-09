@@ -269,6 +269,16 @@ Until 0.5.0 a figure got one `figure only` row and its points were never read. N
   a comma read as a thousands separator only when the paper prints decimal points elsewhere; a pure element needs no
   stated unit basis.
 
+## Priority passes (0.6.2)
+
+Every row gets a priority from the reader's own labels: 1 the values an assessment needs (any ORCHID property code
+other than a lattice or volume value, and the thermodynamic topics), 2 material properties that cross-check
+thermodynamic results (lattice parameters, molar volume, bulk modulus, density, thermal expansion), 3 adjacent
+information (hardness, grain size and the like, samples and method settings). Nothing is dropped, only ordered.
+`compare` counts the disagreements by priority, `items` lists priority 1 first with `open_by_priority`, and `settle`
+and `settle_many` refuse a priority 2 or 3 item while a priority 1 item of the same paper is open. A second look at a
+settled item is always allowed.
+
 ## ORCHID test notes (0.6.1)
 
 0.6.1 answers the notes from a one-paper ORCHID test (issue #1, Liu et al. 2016, Bi-Ni and Bi-Ni-X).
@@ -331,7 +341,7 @@ Until 0.5.0 a figure got one `figure only` row and its points were never read. N
 
 ## Status
 
-Version 0.6.1 (2026-12) answers the notes of a one-paper ORCHID test: evidence classes, registry paper labels, exported phase compositions, misprints shown to the reviewer and a reviewer agent. Version 0.6.0 comes from the Fe-Mn-Ga rounds: rules 192 to 214, figure points of unstated origin, a
+Version 0.6.2 (2026-12) settles the values an assessment needs first (priority passes). Version 0.6.1 answers the notes of a one-paper ORCHID test: evidence classes, registry paper labels, exported phase compositions, misprints shown to the reviewer and a reviewer agent. Version 0.6.0 comes from the Fe-Mn-Ga rounds: rules 192 to 214, figure points of unstated origin, a
 locked ledger for many agents at once, and reopened readings told what to read. Version 0.5.0 reads figures and checks the phases of a state: values read off a figure with a pixel grid
 and their calibration, phase labels mapped to ORCHID's phase registry, and warnings for a composition, a single
 phase or an unprinted phase word where the phases of a state belong. The figure and phase tools are checked on one
