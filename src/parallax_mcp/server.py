@@ -35,7 +35,8 @@ INSTRUCTIONS = (
     "list_projects and use_extractor choose the extractor folder; add_papers enters PDFs where they sit, never "
     "copied. Reader tools (reader_*) need the key "
     "of one packet and touch only that packet. Reviewer tools: status, add_paper, pack (returns one key per reader), "
-    "compare, label_diff, items, show_item, show_items, settle, settle_many, reopen, file_paper, drop. The refining "
+    "compare, label_diff, items, misprints, show_item, show_items, settle, settle_many, reopen, file_paper, drop. "
+    "The refining "
     "loop: every disagreement settled as rule_unclear gets add_rule (or rule_outcome declined) "
     "before the next paper is packed; amend_rule corrects or withdraws one; get_prompt before writing a rule; "
     "scoreboard shows disagreement per prompt version; report writes a page for the user. "
@@ -503,7 +504,8 @@ def compare(paper: str) -> dict:
                     if x.strip()] for r in ("A", "B")}
         d = cmp.label_diff(recs["A"], recs["B"], limit=0)
         return out | {"label_differences": {f: v["differ"] for f, v in d["fields"].items() if v["differ"]},
-                      "rows_only_one_reader": {"A": len(d["only_A"]), "B": len(d["only_B"])}}
+                      "rows_only_one_reader": {"A": len(d["only_A"]), "B": len(d["only_B"])},
+                      **_misprint_note(p, paper)}
     return _call(run)
 
 
@@ -529,10 +531,29 @@ def label_diff(paper: str, fields: list[str] | None = None, limit: int = 25) -> 
     return _call(run)
 
 
+def _misprint_note(p, paper: str) -> dict:
+    n = {r: len(m) for r, m in p.misprints(paper).items()}
+    if not any(n.values()):
+        return {}
+    return {"misprints_noted": n, "misprints_note": "the readers noted places where the paper contradicts itself; "
+            "they are not items. Read them with the misprints tool and check each on the page image."}
+
+
+def misprints(paper: str) -> dict:
+    """The misprints each reader noted (location, quote, what), reader by reader. They are not compared or itemized,
+    so read them here and check each on the page image; a value the paper prints wrongly is settled with cause
+    misprint when it also splits the readers."""
+    def run():
+        p = _project()
+        return {"paper": paper, **p.misprints(paper)}
+    return _call(run)
+
+
 def items(paper: str, include_settled: bool = False) -> dict:
     """The disagreements of a paper: id, page, printed number, kind, and verdict once settled."""
     def run():
-        pp = _project().ledger.paper(paper)
+        p = _project()
+        pp = p.ledger.paper(paper)
         return {"paper": paper, "stage": pp.stage.value, "items": [
             {"id": i.id, "page": i.page, "value": i.value, **({"value_B": i.value_b} if i.value_b else {}),
              "status": i.status,
@@ -540,7 +561,8 @@ def items(paper: str, include_settled: bool = False) -> dict:
              "rule": i.rule, **({"previous": i.previous} if i.previous else {}),
              **({"changed_after_filing": True} if i.changed_after_filing else {})}
             for i in pp.items.values() if include_settled or not i.settled or not i.learned],
-            **({"stale_output": pp.stale_output} if pp.stale_output else {})}
+            **({"stale_output": pp.stale_output} if pp.stale_output else {}),
+            **(_misprint_note(p, paper) if pp.compared is not None else {})}
     return _call(run)
 
 
@@ -848,7 +870,7 @@ READER_TOOLS = [reader_brief, reader_page_text, reader_page_image, reader_digiti
                 reader_write_misprints, reader_check, reader_finish]
 PROJECT_TOOLS = [setup_location, list_projects, new_project, new_extractor, use_extractor, add_papers]
 REVIEWER_TOOLS = [status, add_paper, pack, pack_scout, filter_candidates, candidates, show_candidates,
-                  decide_candidates, reopen_reading, extend_reading, compare, label_diff, items, show_item,
+                  decide_candidates, reopen_reading, extend_reading, compare, label_diff, items, misprints, show_item,
                   show_items, settle, settle_many, reopen, add_rule, amend_rule, rule_outcome,
                   get_prompt, scoreboard, report, file_paper, phase_labels, map_phases, export_orchid, drop]
 TOOLS = READER_TOOLS + PROJECT_TOOLS + REVIEWER_TOOLS

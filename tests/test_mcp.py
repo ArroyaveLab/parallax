@@ -456,3 +456,22 @@ def test_an_ordinary_page_renders_exactly_as_before(project, tmp_path):
         out, _ = call("reader_digitise", key=k, page=1, zoom=zoom, clip=clip, x_axis=[[0, 0], [100, 100]],
                       y_axis=[[0, 0], [100, 100]], points=[[10, 10]], figure="Fig. 1")
         assert out["points"][0]["figure_for_y"]["calibration"]["zoom"] == zoom
+
+
+def test_the_reviewer_sees_the_misprints_the_readers_noted(project):
+    keys, _ = call("pack", paper="T001")
+    ka, kb = keys["key_A"], keys["key_B"]
+    for k in (ka, kb):
+        call("reader_write_rows", key=k, rows=[row(1)])
+    noted = {"ledger_id": row(1)["ledger_id"], "location": "p.1", "quote": QUOTE,
+             "what": "planted: the sign of the enthalpy disagrees with the abstract"}
+    assert "error" not in call("reader_write_misprints", key=kb, misprints=[noted])[0]
+    for k in (ka, kb):
+        assert call("reader_finish", key=k, status="done")[0]["errors"] == 0
+    cmp, _ = call("compare", paper="T001")
+    assert cmp["misprints_noted"] == {"A": 0, "B": 1}
+    assert call("items", paper="T001")[0]["misprints_noted"] == {"A": 0, "B": 1}
+    seen, _ = call("misprints", paper="T001")
+    assert seen["A"] == [] and seen["B"][0]["what"] == noted["what"]
+    call("report")
+    assert "planted: the sign of the enthalpy" in (project / "report.html").read_text(encoding="utf-8")

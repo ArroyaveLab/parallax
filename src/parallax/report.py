@@ -184,6 +184,9 @@ def build(ex: Extraction) -> str:
                     f"the share caused by an unclear prompt from {_pct(a.share(a.counts[0]))} to "
                     f"{_pct(b.share(b.counts[0]))}.")
     scout = _scout(papers)
+    misprint_rows = [[escape(pp.id), r, escape(str(m.get("location", ""))), escape(str(m.get("quote", ""))),
+                      escape(str(m.get("what", "")))]
+                     for f, pp in papers for r, ms in f.misprints(pp.id).items() for m in ms]
     if scout.papers:
         n_dec, n_wait = len(scout.decided), len(scout.waiting)
         summary += (f" The scout read {len(scout.papers)} paper{'s' * (len(scout.papers) != 1)} and listed "
@@ -276,6 +279,11 @@ rest. A relevant value becomes a rule for the pair, or a reason why not.</p>
 <p class="muted">The user's decisions, in the user's own words:</p>
 {_table(["Candidate", "Page", "Material", "Property", "Value", "Decision", "User's words", "Reason", "Rule"],
         scout.decided, "None decided yet.")}
+
+<h2>Misprints the readers noted</h2>
+<p class="muted">Places where a reader found the paper contradicting itself. They are not disagreements, so each is
+checked here on the page image.</p>
+{_table(["Paper", "Reader", "Location", "Quote", "What"], misprint_rows, "None noted.")}
 
 <h2>Still open</h2>
 <p class="muted">Disagreements not yet settled on the page image:</p>

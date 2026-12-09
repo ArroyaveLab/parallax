@@ -8,11 +8,12 @@ basis is a gap in the report, not a default. The one default ORCHID itself state
 is printed), and that is left to ORCHID by writing no pressure.
 
 Each printed phase label gets the model phase it names in ORCHID's phase registry (phases/systems/<SYS>.json of an
-orchid-data checkout) the way ORCHID's own phase rule maps one: the TDB phase name, a standard structure name (fcc,
-bcc, hcp), a liquid, or the formula of the one registry compound with that composition. Any other label (a Greek
-letter, a mineral name) is mapped only by the user's decision, kept in the project's phase_map.json; the report lists
-the labels still unmapped. A value read off a figure has no place in an ORCHID record yet (ORCHID's figure-reading
-pilot will define one), so it is converted, held apart in <stem>_figure_values.jsonl and kept out of the records.
+orchid-data checkout). The user's decision, kept in the project's phase_map.json, comes first; then the label the
+registry files under one phase for this paper; then the way ORCHID's own phase rule maps one (the TDB phase name, a
+standard structure name such as fcc, bcc, hcp, a liquid, the formula of the one registry compound with that
+composition); then a label the registry files from other papers under one phase only. The report lists the labels
+still unmapped. A value read off a figure has no place in an ORCHID record yet (ORCHID's figure-reading pilot will
+define one), so it is converted, held apart in <stem>_figure_values.jsonl and kept out of the records.
 
 The records are checked by ORCHID's own validator (`python contributions/tools/orchid_contrib.py validate FILE`);
 the tests run it when an orchid-data checkout is present.
@@ -45,6 +46,7 @@ RELEASE_UNIT = {
     "LATTICE_B": "nm", "LATTICE_C": "nm", "LATTICE_ALPHA": "°", "LATTICE_BETA": "°", "LATTICE_GAMMA": "°",
     "MOLAR_VOLUME": "cm3/mol", "BULK_MODULUS": "GPa"}
 TEMPERATURE_PROPS = ("INVARIANT_TEMPERATURE", "TRANSITION_TEMPERATURE")
+STATE_PROPS = ("PHASE_COMPOSITION", "PHASE_ASSEMBLAGE")   # the value is the state itself (its compositions, phases)
 ENERGY_PROPS = ("HM_FORM", "GM_FORM", "HM_MIX", "GM_MIX", "HEAT_CONTENT", "TRANSITION_ENTHALPY")
 ENTROPY_PROPS = ("SM_FORM", "SM_MIX", "CPM", "SM")
 MOLAR_ENERGY_PROPS = ("PARTIAL_ENTHALPY", "CHEMICAL_POTENTIAL")   # kJ/mol, no per-atom basis
@@ -53,6 +55,18 @@ EV_KJ_PER_MOL = 96.48533212   # e * N_A, CODATA 2018
 CAL_J = 4.184                 # thermochemical calorie
 STANDARD_PRESSURE = 101325.0
 QUOTE_MAX = 240
+# The words of `method` that tell which evidence class a calculated or cited value belongs to (ORCHID's
+# evidence_class: experimental, model, dft; unspecified only when the paper does not say).
+DFT_METHOD = re.compile(r"(?i)\bDFT\b|density[- ]functional|first[- ]principles|\bab[- ]initio|\bVASP\b|"
+                        r"Quantum ESPRESSO|\bPBE\b|\bLDA\b|\bGGA\b|r2SCAN|\bSCAN\b|\bSQS\b")
+MODEL_METHOD = re.compile(r"(?i)CALPHAD|assess|\bSGTE\b|Thermo-?Calc|Pandat|FactSage|pycalphad|OpenCalphad|"
+                          r"\bTDB\b|\bmodel|calculat|comput|estimat|fitted|optimi[sz]|Miedema|extrapolat|"
+                          r"machine[- ]learn|\bMLIP\b|interatomic potential")
+EXPERIMENT_METHOD = re.compile(r"(?i)measur|calorimet|\bDTA\b|\bDSC\b|thermal analysis|\bEMF\b|\belectromotive|"
+                               r"Knudsen|effusion|X-?ray|\bXRD\b|diffraction|\bEPMA\b|microprobe|\bSEM\b|\bEDS\b|"
+                               r"\bEDX\b|metallograph|dilatometr|resistiv|magnetometr|\bVSM\b|\bSQUID\b|"
+                               r"vapou?r pressure|mass spectrometr|experiment|diffusion couple|equilibrat|"
+                               r"anneal|quench")
 DOI_RE = re.compile(r"^10\.\d{4,9}/\S+$")
 PAGE_RE = re.compile(r"^[A-Za-z]{0,3}\d{1,5}$")
 FORMULA_PART = re.compile(r"([A-Z][a-z]?)(\d*\.?\d*)")
@@ -109,6 +123,26 @@ class Report:
                 "rows_with_phases_not_observed": len(self.not_observed)}
 
 
+def evidence_class(row: dict) -> str:
+    """ORCHID's evidence class of a row's value. A value this paper measured is experimental; a value it calculated is
+    dft when the method names a first-principles calculation and model otherwise (CALPHAD, SGTE unary data, any
+    other model). A cited value takes its class from the method printed for it; it stays unspecified when no method
+    is printed, or when the method names both an experiment and a calculation (calculated from measured EMF)."""
+    vt, method = row.get("value_type"), str(row.get("method") or "")
+    if vt == "measured":
+        return "experimental"
+    dft, model = bool(DFT_METHOD.search(method)), bool(MODEL_METHOD.search(method))
+    if vt == "calculated":
+        return "dft" if dft else "model"
+    if EXPERIMENT_METHOD.search(method):
+        return "experimental" if not (dft or model) else "unspecified"
+    return "dft" if dft else "model" if model else "unspecified"
+
+
+def norm_label(label: str) -> str:
+    return " ".join(str(label).split())
+
+
 class PhaseRegistry:
     """The model phases of ORCHID's phase registry (phases/systems/<SYS>.json of an orchid-data checkout) and the
     user's mapping decisions ({SYSTEM: {label: {"model_phase": ..., ...}}}, the project's phase_map.json)."""
@@ -119,23 +153,36 @@ class PhaseRegistry:
         self._systems: dict[str, dict | None] = {}
 
     def system(self, system: str) -> dict | None:
-        """{"names": {TDB phase name}, "compounds": {composition key: [phase names]}} or None without a registry."""
+        """{"names": {TDB phase name}, "compounds": {composition key: [phase names]}, "paper_labels": {(doi, label):
+        phase}, "labels": {label: {phases}}} or None without a registry. The paper labels are the ones the registry
+        files under a phase (names of namespace "paper", "paper:<doi>:<label>")."""
         if system not in self._systems:
             f = self.root / "phases" / "systems" / f"{system}.json" if self.root else None
             if f is None or not f.exists():
                 self._systems[system] = None
             else:
-                names, compounds = set(), {}
+                names, compounds, paper_labels, labels = set(), {}, {}, {}
                 for ph in json.loads(f.read_text(encoding="utf-8")).get("phases", []):
                     models = ph.get("models") or []
-                    names |= {str(m.get("phase_name", "")).upper() for m in models}
+                    model_names = {str(m.get("phase_name", "")).upper() for m in models}
+                    names |= model_names
+                    preferred = str(ph.get("preferred_name") or "").upper()
+                    if preferred in model_names:
+                        for n in ph.get("names") or []:
+                            if n.get("namespace") != "paper" or not n.get("label"):
+                                continue
+                            label = norm_label(n["label"])
+                            doi = str(n.get("name", ""))[len("paper:"):-len(n["label"]) - 1].lower()
+                            paper_labels[(doi, label)] = preferred
+                            labels.setdefault(label, set()).add(preferred)
                     keys = {composition_key(m.get("composition") or {}) for m in models if m.get("stoichiometric")}
                     if models and all(m.get("stoichiometric") for m in models) and len(keys) == 1:
                         compounds.setdefault(keys.pop(), []).append(models[0]["phase_name"].upper())
-                self._systems[system] = {"names": names, "compounds": compounds}
+                self._systems[system] = {"names": names, "compounds": compounds, "paper_labels": paper_labels,
+                                         "labels": labels}
         return self._systems[system]
 
-    def map(self, system: str, label: str) -> str | None:
+    def map(self, system: str, label: str, doi: str = "") -> str | None:
         reg = self.system(system)
         if reg is None:
             return None
@@ -143,6 +190,8 @@ class PhaseRegistry:
         if decided:
             mp = str(decided["model_phase"] if isinstance(decided, dict) else decided).upper()
             return mp if mp in reg["names"] else None
+        if mp := reg["paper_labels"].get((str(doi).strip().lower(), norm_label(label))):
+            return mp
         key = re.sub(r"[\s-]+", "_", label.strip()).upper()
         for name in (key, STANDARD_NAMES.get(label.strip().lower())):
             if name and name in reg["names"]:
@@ -154,7 +203,8 @@ class PhaseRegistry:
             hits = reg["compounds"].get(composition_key(f), [])
             if len(hits) == 1:
                 return hits[0]
-        return None
+        hits = reg["labels"].get(norm_label(label), set())
+        return next(iter(hits)) if len(hits) == 1 else None
 
 
 def composition_key(c: dict) -> tuple:
@@ -400,7 +450,8 @@ def convert_row(row: dict, contributor: dict, decimal_point: bool = True,
     state = row.get("state")
     if not isinstance(state, dict):
         raise Gap("no_state", "the row has no state (temperature, composition, reference state, unit basis)")
-    value = parse_value(row.get("value"), decimal_point)
+    in_state = code in STATE_PROPS
+    value = None if in_state else parse_value(row.get("value"), decimal_point)
     phases = [str(p) for p in (row.get("phases") or []) if str(p).strip()]
     if not phases:
         raise Gap("no_phase", "the row names no phase; ORCHID needs the phase(s) of the state as printed")
@@ -416,14 +467,17 @@ def convert_row(row: dict, contributor: dict, decimal_point: bool = True,
     atoms = None
     if len(phases) == 1 and (f := parse_formula(phases[0])):
         atoms = sum(f.values())
-    scale, offset, divisor = convert_value(code, row, state, atoms)
-    release = round(value * scale / divisor + offset, 10)
+    if in_state:
+        scale, offset, divisor, release = 1.0, 0.0, 1.0, None
+    else:
+        scale, offset, divisor = convert_value(code, row, state, atoms)
+        release = round(value * scale / divisor + offset, 10)
     st: dict = {}
     system = "-".join(els)
     if registry is not None:
         st["phases"] = []
         for p in phases:
-            mp = registry.map(system, p)
+            mp = registry.map(system, p, str(row.get("doi") or ""))
             st["phases"].append({"label": p, **({"model_phase": mp} if mp else {})})
     else:
         st["phases"] = [{"label": p} for p in phases]
@@ -475,15 +529,20 @@ def convert_row(row: dict, contributor: dict, decimal_point: bool = True,
         "unit": RELEASE_UNIT[code], "value_printed": str(row.get("value_printed", "")),
         "unit_printed": row.get("unit", ""),
         "state": st,
-        "evidence_class": "experimental" if row["value_type"] == "measured" else "unspecified",
+        "evidence_class": evidence_class(row),
         "provenance": prov, "contributor": contributor, "licence_consent": "CC-BY-4.0"}
     if rec["unit"] is None:
         del rec["unit"]
+    if in_state:
+        del rec["value"]
     method = str(row.get("method") or "").strip()
     if method and method.lower() != "not stated":
         rec["method"] = {"kind": method}
     sigma = first_number(str(row.get("uncertainty_printed") or ""))
-    if sigma:
+    if sigma and in_state:
+        warns.append(f"the printed uncertainty {row.get('uncertainty_printed')!r} of a composition is not carried; "
+                     "ORCHID takes a composition's uncertainty as sigma_composition, which the export does not fill")
+    elif sigma:
         s = abs(float(sigma)) * scale / divisor
         kind = str(row.get("uncertainty_meaning") or "not stated")
         rec["uncertainty"] = {"sigma_printed": {"value": round(s, 10), "kind": kind}}
@@ -560,7 +619,7 @@ def datum_key(rec: dict) -> tuple:
     comp = json.dumps({k: round(v, 4) for k, v in sorted((st.get("overall_composition") or {}).items())})
     pcs = json.dumps(sorted(json.dumps({k: round(v, 4) for k, v in sorted(pc["composition"].items())})
                             for pc in st.get("phase_compositions") or []))
-    return (rec["system"], rec["property"], round(rec["value"], 6), round(st.get("temperature_K") or 0.0, 2),
+    return (rec["system"], rec["property"], round(rec.get("value") or 0.0, 6), round(st.get("temperature_K") or 0.0, 2),
             tuple(sorted(p["label"] for p in st["phases"])), rec["provenance"]["doi"].lower(), comp, pcs)
 
 

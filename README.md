@@ -158,7 +158,9 @@ One paper, run from a Claude Code session with the server connected:
    off before `reader_finish` resumes with a note of its rows by page, so a reader that wrote the text of every page
    before the long tables does not write those pages again. There is no volume limit: `compare` refuses a partial
    reading, and the checker names a page where most printed decimal numbers have no row (a skipped table).
-4. `compare`, then for each item `show_item` and `settle`; write the settled file; `file_paper`.
+4. `compare`, then for each item `show_item` and `settle`; read the readers' misprints with `misprints`; write the
+   settled file; `file_paper`. The agent `.claude/agents/parallax-reviewer.md` does the comparing and settling with
+   the reviewer tools only; it proposes rules and leaves adding them, filing and scout decisions to the user.
 5. For each disagreement settled as rule_unclear, `get_prompt`, then `add_rule` (or `rule_outcome` declined, with
    the reason). The next paper cannot be packed until this is done.
 6. `report` writes `report.html` in the project folder: every paper's stage, disagreement per prompt version with a
@@ -209,7 +211,7 @@ The same from the command line: `python -m parallax add-rule O074-012 O074-015 -
 and `python -m parallax scoreboard`.
 
 To connect the server to Claude Code, register it as an MCP server named `parallax-mcp` (for example
-`claude mcp add parallax-mcp -- python -m parallax_mcp`) and copy `.claude/agents/parallax-reader.md` and `parallax-scout.md` into
+`claude mcp add parallax-mcp -- python -m parallax_mcp`) and copy `.claude/agents/parallax-reader.md`, `parallax-scout.md` and `parallax-reviewer.md` into
 `~/.claude/agents/` or the project's `.claude/agents/`, so the reader and scout agents exist.
 
 ## ORCHID thermodynamic states
@@ -267,6 +269,24 @@ Until 0.5.0 a figure got one `figure only` row and its points were never read. N
   a comma read as a thousands separator only when the paper prints decimal points elsewhere; a pure element needs no
   stated unit basis.
 
+## ORCHID test notes (0.6.1)
+
+0.6.1 answers the notes from a one-paper ORCHID test (issue #1, Liu et al. 2016, Bi-Ni and Bi-Ni-X).
+
+- `evidence_class` follows the reader's value type and method: measured is experimental; calculated is dft when the
+  method names a first-principles calculation and model otherwise (CALPHAD, SGTE unary data); a cited value takes the
+  class its printed method names, and stays unspecified when no method is printed or it names both an experiment and
+  a calculation.
+- Phase labels are mapped with the paper labels ORCHID's registry files under each phase: this paper's own label
+  first, then the usual rule, then a label other papers file under one phase only. `(Bi)`, `BiNi` and `fcc(Ni)` of
+  Bi-Ni now map to RHOMBOHEDRAL_A7, BINI_B81 and FCC_A1.
+- `PHASE_COMPOSITION` and `PHASE_ASSEMBLAGE` rows are exported, with the compositions in the state (the compositions
+  of invariant points among them). A printed composition uncertainty is not carried and the report says so.
+- The misprints the readers note are shown to the reviewer: counted in `compare` and `items`, listed by the new
+  `misprints` tool, and in a section of the report page.
+- A reviewer agent, `.claude/agents/parallax-reviewer.md`: compares, settles on the page image and reads the
+  misprints; it proposes rules and leaves adding them, filing and scout decisions to the user.
+
 ## Fe-Mn-Ga rounds (0.6.0)
 
 0.6.0 comes from the Fe-Mn-Ga rounds, about 50 papers on magnetism and phase equilibria read by two readers and a scout.
@@ -305,13 +325,13 @@ Until 0.5.0 a figure got one `figure only` row and its points were never read. N
 | `src/parallax/report.py` | the one-page report |
 | `src/parallax/cli.py` | the commands above |
 | `src/parallax_mcp/server.py` | parallax-mcp |
-| `.claude/agents/parallax-reader.md`, `parallax-scout.md` | the reader and scout agents |
+| `.claude/agents/parallax-reader.md`, `parallax-scout.md`, `parallax-reviewer.md` | the reader, scout and reviewer agents |
 | `examples/walkthrough.ipynb` | one round with two readers and a scout, the user's decision on the scout's candidate, and a refined second round on a generated paper, with its outputs; rebuilt and run by `scripts/build_walkthrough.py` (needs `pip install -e .[notebook]`) |
 | `tests/` | planted cases for the checker (on a generated PDF), the comparison, the ledger, the commands and the server |
 
 ## Status
 
-Version 0.6.0 (2026-12) comes from the Fe-Mn-Ga rounds: rules 192 to 214, figure points of unstated origin, a
+Version 0.6.1 (2026-12) answers the notes of a one-paper ORCHID test: evidence classes, registry paper labels, exported phase compositions, misprints shown to the reviewer and a reviewer agent. Version 0.6.0 comes from the Fe-Mn-Ga rounds: rules 192 to 214, figure points of unstated origin, a
 locked ledger for many agents at once, and reopened readings told what to read. Version 0.5.0 reads figures and checks the phases of a state: values read off a figure with a pixel grid
 and their calibration, phase labels mapped to ORCHID's phase registry, and warnings for a composition, a single
 phase or an unprinted phase word where the phases of a state belong. The figure and phase tools are checked on one

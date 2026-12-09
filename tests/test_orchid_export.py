@@ -440,3 +440,93 @@ def test_phase_labels_and_the_users_mapping_through_the_tools(project, tmp_path)
     assert exp["phase_labels_mapped"] == "1 of 1" and "phase_mapping" not in exp
     rec = json.loads((tmp_path / "out" / "parallax-orchid-b.json").read_text(encoding="utf-8"))["records"][0]
     assert rec["state"]["phases"] == [{"label": "ScPO4", "model_phase": "SCPO4_XENOTIME"}]
+
+
+@pytest.mark.parametrize("value_type, method, expected", [
+    ("measured", "solution calorimetry", "experimental"),
+    ("calculated", "CALPHAD calculation with Table III parameters", "model"),
+    ("calculated", "", "model"),
+    ("calculated", "DFT, VASP with PBE", "dft"),
+    ("cited", "SGTE unary data", "model"),
+    ("cited", "DTA measurements", "experimental"),
+    ("cited", "calculated from measured EMF", "unspecified"),
+    ("cited", "first-principles calculations", "dft"),
+    ("cited", "", "unspecified"),
+    ("cited", "not stated", "unspecified"),
+])
+def test_the_evidence_class_follows_the_value_type_and_method(value_type, method, expected):
+    src = {} if value_type == "measured" else {"source": "Smith 1990 [4]"}
+    rep = ox.export_rows([row(value_type=value_type, method=method, **src)], WHO)
+    assert rep.records[0]["evidence_class"] == expected, rep.skipped
+
+
+def labelled_registry(root):
+    """A registry that files paper labels under its phases, as ORCHID's does (names of namespace "paper")."""
+    d = root / "phases" / "systems"
+    d.mkdir(parents=True)
+
+    def phase(name, labels):
+        return {"preferred_name": name, "models": [{"phase_name": name, "stoichiometric": False}],
+                "names": [{"name": f"paper:{doi}:{label}", "namespace": "paper", "label": label}
+                          for doi, label in labels]}
+
+    phases = [phase("RHOMBOHEDRAL_A7", [("10.1/a", "(Bi)")]), phase("BINI_B81", [("10.1/b", "BiNi")]),
+              phase("FCC_A1", [("10.1/a", "(Ni)"), ("10.1/b", "fcc(Ni)")]),
+              phase("BI3NI", [("10.1/a", "\u03b2"), ("10.1/b", "NiBi3")]), phase("LIQUID", [("10.1/b", "\u03b2")])]
+    (d / "BI-NI.json").write_text(json.dumps({"system": "BI-NI", "phases": phases}), encoding="utf-8")
+    return root
+
+
+def test_a_label_the_registry_files_under_one_phase_is_mapped(tmp_path):
+    reg = ox.PhaseRegistry(labelled_registry(tmp_path))
+    assert reg.map("BI-NI", "(Bi)") == "RHOMBOHEDRAL_A7"          # filed from another paper, one phase only
+    assert reg.map("BI-NI", "BiNi") == "BINI_B81" and reg.map("BI-NI", "fcc(Ni)") == "FCC_A1"
+    assert reg.map("BI-NI", "\u03b2") is None                      # two papers file it under two phases
+    assert reg.map("BI-NI", "\u03b2", "10.1/A") == "BI3NI"         # this paper's own label decides
+    assert reg.map("BI-NI", "\u03b2", "10.1/b") == "LIQUID"
+    assert reg.map("BI-NI", "(Cu)") is None
+
+
+def test_bi_ni_labels_map_with_orchids_own_registry():
+    if not TOOL.exists():
+        pytest.skip("no orchid-data checkout")
+    reg = ox.PhaseRegistry(ORCHID_DATA)
+    got = {label: reg.map("BI-NI", label) for label in ("(Bi)", "BiNi", "fcc(Ni)", "Liquid", "NiBi3")}
+    assert got == {"(Bi)": "RHOMBOHEDRAL_A7", "BiNi": "BINI_B81", "fcc(Ni)": "FCC_A1", "Liquid": "LIQUID",
+                   "NiBi3": "BI3NI"}
+
+
+def invariant_composition(**kw):
+    return alloy(system="Bi-Ni", property_code="PHASE_COMPOSITION", topic="composition", value="99.6",
+                 value_printed="99.6", unit="at.% Bi", phases=["L", "(Bi)", "NiBi3"], location="p.5, Table IV",
+                 quote="Eutectic 544.5 99.6", uncertainty_printed="0.1",
+                 state={"temperature_printed": "544.5 K",
+                        "phase_compositions": [{"phase": "L", "basis": "atomic_percent",
+                                                "values": {"Bi": 99.6, "Ni": 0.4}}],
+                        "reaction": {"printed": "L = (Bi) + NiBi3", "type": "eutectic"}}) | kw
+
+
+def test_a_composition_of_an_invariant_point_is_exported_in_its_state():
+    rep = ox.export_rows([invariant_composition()], WHO)
+    assert rep.summary()["exported"] == 1, rep.skipped
+    r = rep.records[0]
+    assert "value" not in r and "unit" not in r and r["value_printed"] == "99.6"
+    assert r["state"]["phase_compositions"] == [{"phase": "L", "composition": {"BI": 0.996, "NI": 0.004}}]
+    assert r["state"]["temperature_K"] == 544.5
+    assert "uncertainty" not in r and any("sigma_composition" in w["text"] for w in rep.warnings)
+    st = invariant_composition()["state"]
+    rep = ox.export_rows([invariant_composition(state={k: v for k, v in st.items() if k != "phase_compositions"})],
+                         WHO)
+    assert rep.skipped[0]["reasons"][0]["code"] == "composition_missing"
+
+
+def test_orchid_validator_accepts_a_phase_composition(tmp_path):
+    if not TOOL.exists():
+        pytest.skip("no orchid-data checkout")
+    rep = ox.export_rows([invariant_composition(doi="10.1007/s11664-015-4272-9")], WHO, ox.PhaseRegistry(ORCHID_DATA))
+    assert len(rep.records) == 1, rep.skipped
+    out = ox.write(rep, tmp_path / "contributions" / "data", "test-b")
+    res = subprocess.run([sys.executable, str(TOOL), "validate", out["records"], "--data", str(tmp_path),
+                          "--release-data", str(ORCHID_DATA)],
+                         capture_output=True, text=True, encoding="utf-8", timeout=300)
+    assert "0 error(s)" in res.stdout and "1 contributed value(s) converted" in res.stdout, res.stdout

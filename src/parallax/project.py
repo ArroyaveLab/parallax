@@ -417,6 +417,17 @@ class Extraction:
             raise ProjectError(f"{paper} reader {reader} is not packed")
         return Packet(folder, json.loads((folder / "meta.json").read_text(encoding="utf-8")))
 
+    def misprints(self, paper: str) -> dict[str, list[dict]]:
+        """What each reader wrote into misprints.jsonl (places where the paper contradicts itself), reader by reader.
+        They are not compared or itemized, so the reviewer reads them here."""
+        out = {}
+        for r in ("A", "B"):
+            try:
+                out[r] = _jsonl(self.packet(paper, r).misprints)
+            except (ProjectError, FileNotFoundError):
+                out[r] = []
+        return out
+
     def reopen_reading(self, paper: str, reader: str, reason: str, by: str, task: str = "") -> str:
         """Let a reader go on with its own reading before the comparison (fix rows the check names, read what a
         partial reading left, or resume one whose agent stopped before finishing) and return its new key. The
