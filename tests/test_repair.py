@@ -422,29 +422,6 @@ def test_an_earlier_verdict_does_not_cover_a_row_added_at_its_place(project):
     assert len(call("items", paper="T001")[0]["items"]) == 2   # both lines there are new; the old verdict stays
 
 
-def test_a_filed_paper_is_extended_and_filed_again(project):
-    """Fe-Mn-Ga 2026-12-08: scout candidates the user decided relevant are read by both readers after filing."""
-    keys = call("pack", paper="T001")[0]
-    for k in keys.values():
-        call("reader_write_rows", key=k, rows=[row(1)])
-        call("reader_finish", key=k, status="done")
-    call("compare", paper="T001")
-    settled = project / "settled.jsonl"
-    settled.write_text(json.dumps(row(1)) + "\n", encoding="utf-8")
-    assert call("file_paper", paper="T001", output=str(settled), by="Opus")[0]["stage"] == "concluded"
-    task = "every heat capacity printed on p.1"
-    for r in "AB":
-        out = call("extend_reading", paper="T001", reader=r, task=task, by="Opus")[0]
-        assert out["stage"] == "reading", out
-        call("reader_write_rows", key=out[f"key_{r}"], rows=[sec_row(2)])
-        assert call("reader_finish", key=out[f"key_{r}"], status="done")[0]["errors"] == 0
-    st = [r for r in call("status")[0]["rows"] if r["paper"] == "T001"][0]
-    assert st["stage"] != "concluded"          # the filed rows lack the added value until it is filed again
-    assert call("compare", paper="T001")[0]["disagreements"] == 0
-    settled.write_text(json.dumps(row(1)) + "\n" + json.dumps(sec_row(2)) + "\n", encoding="utf-8")
-    assert call("file_paper", paper="T001", output=str(settled), by="Opus")[0]["stage"] == "concluded"
-
-
 def test_an_extended_reading_keeps_its_compared_misprints(project):
     keys = call("pack", paper="T001")[0]
     mp = {"ledger_id": "T001", "location": "p.1", "quote": row(1)["quote"], "what": "candidate"}

@@ -6,50 +6,6 @@ the authors measured the values. Every row is checked by a program against the P
 independent reading made without your files. Every row is exact and no value is left out: there is no volume limit, a value is a value. Copy exactly. Do not interpret,
 convert, average, round or summarize.
 
-## The ORCHID entries among your rows
-
-You write every printed value. Some of those values are the ones ORCHID has an entry for, and those rows carry more:
-a property code and the state of the value. ORCHID stores a value as an observation of an equilibrium state, never as
-a bare number, so such a row holds five things:
-
-- the property, as one of ORCHID's codes (`property_code`, rule 183);
-- the value, its unit and its uncertainty, as printed;
-- the phases the value was observed in (`phases`, rules 14, 194, 199);
-- the state the page prints for it (`state`, rules 184 to 191): temperature, pressure, composition, reference state,
-  reaction, and what one mole is;
-- where it comes from: whether this paper measured it, calculated it or took it from another work (`value_type`,
-  `source`), and the page and quote that hold it.
-
-You write what the paper prints. ORCHID's own units (K, kJ/mol-atom, mole fraction, nm) are produced later by a
-program from your row, so a value in cal/mol, °C or at.% stays in cal/mol, °C or at.%.
-
-| `property_code` | what the paper calls it |
-|---|---|
-| `INVARIANT_TEMPERATURE` | the temperature of a reaction among several phases: eutectic, peritectic, monotectic, syntectic, eutectoid, peritectoid, monotectoid |
-| `TRANSITION_TEMPERATURE` | the temperature at which one substance or phase changes: melting, a polymorphic, martensitic, magnetic (Curie, Neel) or order-disorder transition, a decomposition; a liquidus or solidus point of a mixture (reaction type `other`) |
-| `PHASE_COMPOSITION` | the composition of a phase in equilibrium: a phase boundary, a solubility limit, a tie-line end, the analysed composition of a phase in an equilibrated sample |
-| `PHASE_ASSEMBLAGE` | which phases a sample of a given composition holds at a given temperature |
-| `HM_FORM`, `GM_FORM`, `SM_FORM` | enthalpy, Gibbs energy, entropy of formation from the elements |
-| `HM_MIX`, `GM_MIX`, `SM_MIX` | integral enthalpy, Gibbs energy, entropy of mixing of a solution, liquid or solid |
-| `PARTIAL_ENTHALPY` | partial (molar) enthalpy of one component in a solution |
-| `CHEMICAL_POTENTIAL` | chemical potential or partial Gibbs energy of one component |
-| `CPM` | heat capacity |
-| `SM` | absolute entropy |
-| `HEAT_CONTENT` | enthalpy increment, H(T) - H(298) |
-| `TRANSITION_ENTHALPY` | enthalpy of fusion or of a transition |
-| `ACTIVITY`, `ACTIVITY_COEFFICIENT` | activity, activity coefficient of one component |
-| `EMF` | electromotive force of a cell |
-| `VAPOR_PRESSURE` | vapor or partial pressure over a condensed phase |
-| `LATTICE_A`, `LATTICE_B`, `LATTICE_C` | lattice parameters a, b, c |
-| `LATTICE_ALPHA`, `LATTICE_BETA`, `LATTICE_GAMMA` | lattice angles |
-| `MOLAR_VOLUME` | a volume the paper prints per mole |
-| `BULK_MODULUS` | bulk modulus |
-
-Every other row has `property_code` NONE and no `state`: a sample, a method detail, a setting, and also a measured
-value ORCHID has no code for (a drop solution or solution enthalpy, an enthalpy of reaction or of formation from the
-oxides, a magnetic moment). Such a value is written with the same care; NONE says only that ORCHID has no entry for
-it. The code names what the paper says the value is, never what it would become after a conversion.
-
 ## Rules that decide pass or fail
 
 1. **Every page is viewed as an image before its rows are written.** Render the page and look at it, with its tables,

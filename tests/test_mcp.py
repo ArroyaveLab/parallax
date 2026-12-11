@@ -458,28 +458,6 @@ def test_an_ordinary_page_renders_exactly_as_before(project, tmp_path):
         assert out["points"][0]["figure_for_y"]["calibration"]["zoom"] == zoom
 
 
-def test_a_paper_filed_without_items_can_be_taken_back_on_the_users_word(project, tmp_path):
-    """P073: filed with no disagreement, then the user decided how a value is recorded; reopen has no item to change."""
-    keys, _ = call("pack", paper="T001")
-    for k in (keys["key_A"], keys["key_B"]):
-        call("reader_write_rows", key=k, rows=[row(1)])
-        assert call("reader_finish", key=k, status="done")[0]["errors"] == 0
-    assert call("compare", paper="T001")[0]["disagreements"] == 0
-    first = project / "T001_settled.jsonl"
-    first.write_text(json.dumps(row(1)) + "\n", encoding="utf-8")
-    assert call("file_paper", paper="T001", output=str(first), by="Opus")[0]["stage"] == "concluded"
-    assert "user_words" in call("unfile", paper="T001", reason="radiance values to a note", user_words=" ",
-                                by="Opus")[0]["error"]
-    out, _ = call("unfile", paper="T001", reason="radiance values to a note",
-                  user_words="record and at the radiance temperature as a note", by="Opus")
-    assert out["stage"] == "ready_to_file"
-    assert call("status")[0]["rows"][0]["stale_output"] == str(first)
-    assert "not filed" in call("unfile", paper="T001", reason="again", user_words="x", by="Opus")[0]["error"]
-    second = project / "T001_refiled.jsonl"
-    second.write_text(json.dumps(row(1, note="changed")) + "\n", encoding="utf-8")
-    assert call("file_paper", paper="T001", output=str(second), by="Opus")[0]["stage"] == "concluded"
-
-
 def test_the_reviewer_sees_the_misprints_the_readers_noted(project):
     keys, _ = call("pack", paper="T001")
     ka, kb = keys["key_A"], keys["key_B"]

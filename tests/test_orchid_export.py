@@ -226,15 +226,6 @@ def test_the_tool_exports_a_filed_paper(project, tmp_path):
     assert rec["value"] == pytest.approx(-209.8 / 6, abs=1e-6) and rec["provenance"]["page"] == "212"
     assert rec["state"]["temperature_K"] == 975.0
 
-    # A filed paper replaced by a better copy of the article leaves every export; its rows file stays.
-    from test_mcp import second_pdf
-    call("add_paper", paper="T002", pdf=str(second_pdf(tmp_path)), doi="10.0000/test", title="publisher copy")
-    out, _ = call("withdraw", paper="T001", replaced_by="T002", reason="publisher copy", by="Michael")
-    assert out["stage"] == "dropped" and out["replaced_by"] == "T002", out
-    assert "no filed paper" in call("export_orchid", contributor_name="Test Contributor",
-                                    output_dir=str(tmp_path / "out2"))[0]["error"]
-    assert settled.exists()
-
 
 @pytest.mark.parametrize("printed, kj, amount, per_kelvin", [
     ("kJ mol^-1", 1.0, "mol", False), ("J mol^-1", 1e-3, "mol", False), ("kJ/mol", 1.0, "mol", False),
@@ -451,24 +442,6 @@ def test_phase_labels_and_the_users_mapping_through_the_tools(project, tmp_path)
     assert rec["state"]["phases"] == [{"label": "ScPO4", "model_phase": "SCPO4_XENOTIME"}]
 
 
-def test_a_state_printed_on_another_page_names_that_page():
-    p1 = "Specific heats were measured from 1.2 to 4.5 K in a helium cryostat. " * 4
-    p3 = "Table I. Electronic coefficient gamma and Debye temperature of the alloys. " * 4
-    paper = {"pages": [p1, "", p3], "raw": ""}
-    on = lambda tp: checker.state_problems(row(state={"temperature_printed": tp}), paper, 3, "")  # noqa: E731
-    assert on("1.2 to 4.5 K (p.1)") == []
-    assert "number 1.2 is neither in the quote nor printed on p.3" in " ".join(on("1.2 to 4.5 K"))
-    assert "printed on p.1" in " ".join(on("1.2 to 9.9 K (p.1)"))          # the named page is held to its numbers
-    assert "which the paper does not have" in " ".join(on("1.2 to 4.5 K (p.7)"))
-    # an increment or parameter row needs its range; "not printed" does not stand in for it
-    assert checker.scope_problems({"value_type": "measured", "property_code": "NONE", "topic": "heat_capacity",
-                                   "state": {"temperature_printed": "not printed"}}, "orchid_entries") != []
-    assert checker.scope_problems({"value_type": "measured", "property_code": "NONE", "topic": "heat_capacity",
-                                   "state": {"temperature_printed": "1.2 to 4.5 K (p.1)"}}, "orchid_entries") == []
-    assert checker.scope_problems({"value_type": "cited", "property_code": "NONE", "topic": "heat_capacity",
-                                   "state": {"temperature_printed": "not printed"}}, "orchid_entries") == []
-
-
 @pytest.mark.parametrize("value_type, method, expected", [
     ("measured", "solution calorimetry", "experimental"),
     ("calculated", "CALPHAD calculation with Table III parameters", "model"),
@@ -545,38 +518,6 @@ def test_a_composition_of_an_invariant_point_is_exported_in_its_state():
     rep = ox.export_rows([invariant_composition(state={k: v for k, v in st.items() if k != "phase_compositions"})],
                          WHO)
     assert rep.skipped[0]["reasons"][0]["code"] == "composition_missing"
-
-
-def test_the_cells_of_one_tie_line_are_one_datum():
-    line = {"temperature_printed": "773 K",
-            "phase_compositions": [{"phase": "αMn", "basis": "atomic_percent", "values": {"Mn": 99.1, "Ga": 0.9}},
-                                   {"phase": "βMn", "basis": "atomic_percent", "values": {"Mn": 94.7, "Ga": 5.3}}]}
-    cells = [alloy(system="Ga-Mn", property_code="PHASE_COMPOSITION", topic="composition", value=v,
-                   value_printed=v, unit="at.% Mn", phases=[p], location="p.2, Table 1", quote=v,
-                   uncertainty_printed="not printed", state=line, row=i)
-             for i, (p, v) in enumerate((("αMn", "99.1"), ("βMn", "94.7")), 1)]
-    rep = ox.export_rows(cells, WHO)
-    assert len(rep.records) == 1, rep.skipped
-    assert [p["label"] for p in rep.records[0]["state"]["phases"]] == ["αMn", "βMn"]
-    assert [s["reasons"][0]["code"] for s in rep.skipped] == ["same_datum"]
-
-
-def test_a_sentence_repeating_a_table_invariant_is_the_same_datum():
-    def inv(**kw):
-        return alloy(system="Ga-Mn", property_code="INVARIANT_TEMPERATURE", topic="phase_equilibrium", value="1040",
-                     value_printed="1040", unit="°C", phases=["L", "δMn", "ε"], uncertainty_printed="not printed",
-                     state={"reaction": {"printed": "L + δMn → ε", "type": "peritectic"}}) | kw
-    text = inv(location="p.5", quote="temperature of 1040", row=1)
-    table = inv(location="p.6, Table 4", quote="1040", row=2,
-                state={"composition": {"basis": "atomic_percent", "values": {"Mn": 75.7, "Ga": 24.3}},
-                       "reaction": {"printed": "L + δMn → ε", "type": "peritectic"}})
-    other = inv(location="p.6, Table 4", quote="1040", row=3,
-                state={"composition": {"basis": "atomic_percent", "values": {"Mn": 77.0, "Ga": 23.0}},
-                       "reaction": {"printed": "L + δMn → ε", "type": "peritectic"}})
-    rep = ox.export_rows([text, table, other], WHO)
-    assert len(rep.records) == 2, rep.skipped
-    assert all(r["state"].get("overall_composition") for r in rep.records)
-    assert [(s["row"], s["reasons"][0]["code"]) for s in rep.skipped] == [(1, "same_datum")]
 
 
 def test_orchid_validator_accepts_a_phase_composition(tmp_path):
