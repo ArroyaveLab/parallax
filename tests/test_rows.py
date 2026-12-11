@@ -194,11 +194,18 @@ def test_a_digitised_value_is_redone_from_its_calibration(folder):
 
 @pytest.mark.parametrize("change, want", [
     ({"location": "p.1, Sec. 3"}, "location must name Fig. 2"),
-    ({"value_type": "calculated"}, "a calculated curve is not read"),
+    ({"value_type": "sample"}, "a calculated curve is not read"),
     ({"value": "about 15"}, "value of a figure reading is one number"),
 ])
 def test_what_a_figure_reading_needs(folder, change, want):
     assert want in " ".join(errors(run(folder, [figure_row(**change)])))
+
+
+def test_a_calculated_marker_is_read_as_calculated_and_names_its_calculation(folder):
+    """Approved 2026-12-07 (Fe-Mn-Ga batch decision 4): calculated markers were filed as measured before."""
+    assert errors(run(folder, [figure_row(value_type="calculated", method="DFT, VASP, PBE")])) == []
+    msg = " ".join(errors(run(folder, [figure_row(value_type="calculated", method="")])))
+    assert "names the calculation in method" in msg
 
 
 def test_a_figure_point_of_unstated_origin_is_other_with_a_note(folder):

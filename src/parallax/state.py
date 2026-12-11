@@ -34,12 +34,24 @@ class Kind(str, Enum):
     RULE_DECLINED = "rule_declined"
     FILED = "filed"
     DROPPED = "dropped"
+    WITHDRAWN = "withdrawn"   # a filed paper replaced by another listed paper (a better copy of the same article)
+    UNFILED = "unfiled"   # a filed paper taken back to be filed again from a changed settle file, on the user's word
     SCOUT_PACKED = "scout_packed"
     SCOUT_RETURNED = "scout_returned"
     CANDIDATES_FILTERED = "candidates_filtered"
     CANDIDATE_DECIDED = "candidate_decided"
     CANDIDATE_RULE_ADDED = "candidate_rule_added"
     CANDIDATE_RULE_DECLINED = "candidate_rule_declined"
+    # The discovery pass: a first pass imported from ORCHID's route, two sealed scouts, the three-way match.
+    FIRST_PASS_IMPORTED = "first_pass_imported"
+    SCOUTS_PACKED = "scouts_packed"
+    SCOUT_FINISHED = "scout_finished"
+    MATCHED = "matched"
+    CHECK_SETTLED = "check_settled"
+    CHECK_REOPENED = "check_reopened"
+    SCOUT_RULE_ADDED = "scout_rule_added"
+    SCOUT_RULE_DECLINED = "scout_rule_declined"
+    FIND_DECIDED = "find_decided"
 
 
 class Reader(str, Enum):
@@ -77,12 +89,23 @@ class MatchKind(str, Enum):
     FIGURE = "by_figure_reading"
 
 
+class FindDecision(str, Enum):
+    """What the user decides about a property the first pass did not read. Only the user sets one."""
+    KEEP = "keep"                 # wanted as it is
+    SECOND_PASS = "second_pass"   # wanted, read again by a full reading for that property
+    NOT_RELEVANT = "not_relevant"
+
+
+SCOUTS = ("S1", "S2")
+
+
 class Stage(str, Enum):
     LISTED = "listed"
     PACKED = "packed"
     READING = "reading"
     CHECKING = "checking"
     READY_TO_COMPARE = "ready_to_compare"
+    READY_TO_MATCH = "ready_to_match"
     SETTLING = "settling"
     SCOUTING = "scouting"
     READY_TO_FILE = "ready_to_file"
@@ -153,6 +176,68 @@ class Candidate:
 
 
 @dataclass
+class Check:
+    """One line of the three-way match a person settles on the page image (discovery.CheckKind)."""
+    id: str
+    kind: str
+    page: str
+    value: str
+    other: str = ""
+    note: str = ""
+    finding: str | None = None
+    cause: Cause | None = None
+    rule: str | None = None          # scout rule number added, or the reason none was added
+    rule_declined: bool = False
+    previous: list[str] = field(default_factory=list)
+
+    @property
+    def settled(self) -> bool:
+        return self.finding is not None
+
+    @property
+    def learned(self) -> bool:
+        return self.cause is not Cause.RULE_UNCLEAR or self.rule is not None
+
+
+@dataclass
+class Find:
+    """A property and value the scouts found that the first pass does not hold. held_by names the check a person
+    settles first; until then the user does not see it, and a check that finds no such value closes it."""
+    id: str
+    page: str
+    material: str
+    prop: str
+    value: str
+    scouts: list[str] = field(default_factory=list)
+    held_by: str | None = None
+    decision: FindDecision | None = None
+    reason: str = ""
+    user_words: str = ""
+    previous: list[str] = field(default_factory=list)
+
+
+@dataclass
+class Discovery:
+    """The discovery pass of one paper: first pass, the two scouts, and what the match left for people."""
+    first_pass: dict | None = None                         # source kind, file, rows
+    packed: dict[str, str] = field(default_factory=dict)   # S1/S2 -> scout prompt version
+    returned: dict[str, str] = field(default_factory=dict)  # S1/S2 -> done | partial
+    errors: dict[str, int] = field(default_factory=dict)
+    matched: dict | None = None                            # counts of the last match
+    checks: dict[str, Check] = field(default_factory=dict)
+    finds: dict[str, Find] = field(default_factory=dict)
+
+    def shown(self, f: Find) -> bool | None:
+        """True when the user sees the find, False when its check closed it, None while it is held."""
+        from .discovery import find_shown
+        c = self.checks.get(f.held_by) if f.held_by else None
+        return find_shown(c.kind if c else None, c.finding if c else None)
+
+    def open_finds(self) -> list[Find]:
+        return [f for f in self.finds.values() if self.shown(f) and f.decision is None]
+
+
+@dataclass
 class Paper:
     id: str
     title: str = ""
@@ -164,6 +249,7 @@ class Paper:
     filed: str | None = None
     stale_output: str | None = None   # the filed rows file a later change made out of date
     dropped: str | None = None
+    replaced_by: str | None = None      # set when a filed paper is withdrawn; `filed` keeps its rows file for history
     scout_packed: str | None = None     # prompt version of the scout's packet; None when no scout was packed
     scout_returned: str | None = None   # done | partial
     scout_errors: int | None = None
@@ -174,6 +260,7 @@ class Paper:
     # reader (A, B, or "S" for the scout) -> what the reviewer asked it to read when its reading was last reopened;
     # its brief shows this
     reopen_task: dict[Reader | str, str] = field(default_factory=dict)
+    discovery: Discovery | None = None   # set once the paper is read in the discovery pass
 
     @property
     def scout_pending(self) -> bool:
@@ -184,6 +271,8 @@ class Paper:
     def stage(self) -> Stage:
         if self.dropped is not None:
             return Stage.DROPPED
+        if self.discovery is not None:
+            return self._discovery_stage()
         both = set(Reader)
         if self.filed is not None:
             if not all(i.learned for i in self.items.values()):
@@ -208,7 +297,51 @@ class Paper:
             return Stage.READING
         return Stage.PACKED if self.packed else Stage.LISTED
 
+    def _discovery_stage(self) -> Stage:
+        d = self.discovery
+        if d.matched is not None:
+            if not all(c.settled for c in d.checks.values()):
+                return Stage.SETTLING
+            if not all(c.learned for c in d.checks.values()):
+                return Stage.LEARNING
+            return Stage.DECIDING if d.open_finds() else Stage.CONCLUDED
+        if set(d.packed) != set(SCOUTS) or d.first_pass is None:
+            return Stage.PACKED if d.packed or d.first_pass else Stage.LISTED
+        if set(d.returned) != set(SCOUTS):
+            return Stage.READING
+        if any(v != "done" for v in d.returned.values()) or any(d.errors.get(s) for s in SCOUTS):
+            return Stage.CHECKING
+        return Stage.READY_TO_MATCH
+
+    def _discovery_action(self) -> str:
+        d, s = self.discovery, self.stage
+        if s in (Stage.LISTED, Stage.PACKED):
+            todo = (["import the first pass (import_first_pass)"] if d.first_pass is None else []) + \
+                   ([f"pack scout {', '.join(x for x in SCOUTS if x not in d.packed)} (pack_scouts)"]
+                    if set(d.packed) != set(SCOUTS) else [])
+            return "; ".join(todo)
+        if s is Stage.READING:
+            return "waiting for scout " + ", ".join(x for x in SCOUTS if x not in d.returned)
+        if s is Stage.CHECKING:
+            partial = [x for x in SCOUTS if d.returned.get(x) == "partial"]
+            bad = [f"{x} ({d.errors[x]} errors)" for x in SCOUTS if d.errors.get(x)]
+            return "; ".join((["reopen scout " + ", ".join(partial) + " (partial reading; no volume limit, it reads "
+                               "to the end)"] if partial else []) + (["reopen scout " + ", ".join(bad)] if bad else []))
+        if s is Stage.READY_TO_MATCH:
+            return "match the two scouts and the first pass (match)"
+        if s is Stage.SETTLING:
+            n = sum(not c.settled for c in d.checks.values())
+            return f"settle {n} checks on the page image"
+        if s is Stage.LEARNING:
+            n = sum(not c.learned for c in d.checks.values())
+            return f"add a scout rule, or say why not, for {n} checks settled as rule_unclear"
+        if s is Stage.DECIDING:
+            return f"the user decides {len(d.open_finds())} properties the first pass did not read"
+        return ""
+
     def next_action(self) -> str:
+        if self.discovery is not None:
+            return self._discovery_action() if self.dropped is None else ""
         action = self._next_action()
         # A partial scout is reopened, never filtered; before its stage comes, it is said beside the pair's next step.
         early = self.stage not in (Stage.SCOUTING, Stage.DROPPED)
@@ -223,7 +356,7 @@ class Paper:
             return ", ".join(r.value for r in Reader if r not in d)
 
         if s is Stage.LISTED:
-            return "pack the reader folders"
+            return "import the first pass (import_first_pass) and pack the two scouts (pack_scouts)"
         if s is Stage.PACKED:
             return f"pack reader {missing(self.packed)}"
         partial = [r.value for r in Reader if self.returned.get(r) == "partial"]
@@ -358,9 +491,18 @@ class Ledger:
         if p.dropped is not None:
             raise LedgerError(f"paper {pid} was dropped ({p.dropped})")
         after_filing = (Kind.RULE_ADDED, Kind.RULE_DECLINED, Kind.REOPENED, Kind.SETTLED, Kind.CANDIDATE_DECIDED,
-                        Kind.CANDIDATE_RULE_ADDED, Kind.CANDIDATE_RULE_DECLINED)
+                        Kind.CANDIDATE_RULE_ADDED, Kind.CANDIDATE_RULE_DECLINED, Kind.WITHDRAWN,
+                        Kind.READING_EXTENDED, Kind.UNFILED)
         if p.filed is not None and kind not in after_filing:
             raise LedgerError(f"paper {pid} is filed; only rule events and changing a settled item may follow")
+        discovery_kind = kind in DISCOVERY_KINDS or (kind is Kind.READING_REOPENED and e.get("reader") in SCOUTS)
+        if discovery_kind:
+            if p.packed or p.scout_packed is not None:
+                raise LedgerError(f"{pid} is read by the reader pair; the discovery pass starts on a paper of its own")
+            _apply_discovery(p, kind, e)
+            return
+        if p.discovery is not None and kind not in (Kind.DROPPED,):
+            raise LedgerError(f"{pid} is read in the discovery pass; {kind.value} belongs to the reader pair")
         if kind is Kind.PACKED:
             r = Reader(e["reader"])
             if p.compared is not None:
@@ -419,6 +561,10 @@ class Ledger:
             # Extending again before the reader returned gives it a new key (its agent stopped with its session); the
             # rows it added stay and still count from the same rows_before.
             _need(e, "task")
+            # A filed paper may be extended too (values the user decided relevant from the scout): its filed rows lack
+            # what is added, so it is settled and filed again, the way a verdict changed after filing does.
+            if p.filed is not None:
+                p.stale_output, p.filed = p.filed, None
             p.extending.setdefault(r, int(_need(e, "rows_before")))
             p.returned.pop(r, None)
             p.checked.pop(r, None)
@@ -523,8 +669,26 @@ class Ledger:
             if p.stage is not Stage.READY_TO_FILE:
                 raise LedgerError(f"{pid} filed at stage {p.stage.value}; {p.next_action()}")
             p.filed, p.stale_output = _need(e, "output"), None
+        elif kind is Kind.UNFILED:
+            # A paper filed with no disagreement has no settled item to reopen, so a decision the user makes after
+            # filing (how a value is recorded) has no other way back. The filed rows stay as the stale output.
+            if p.filed is None:
+                raise LedgerError(f"paper {pid} is not filed; there is nothing to take back")
+            if not str(e.get("reason") or "").strip() or not str(e.get("user_words") or "").strip():
+                raise LedgerError(f"unfiled on {pid} needs a reason and the user_words that decided it")
+            p.stale_output, p.filed = p.filed, None
         elif kind is Kind.DROPPED:
             p.dropped = _need(e, "reason")
+        elif kind is Kind.WITHDRAWN:
+            # Filed rows cannot be dropped, and a packet is tied to its PDF, so a better copy of an article is read as
+            # a new paper and the old one is withdrawn: closed like a dropped paper and left out of every export.
+            if p.filed is None and p.stale_output is None:
+                raise LedgerError(f"paper {pid} is not filed; drop it instead")
+            new, reason = _need(e, "replaced_by"), _need(e, "reason")
+            if new == pid:
+                raise LedgerError(f"paper {pid} cannot replace itself")
+            self.paper(new)
+            p.replaced_by, p.dropped = new, f"withdrawn, replaced by {new}: {reason}"
 
 
 def _unfile(p: Paper, it: Item) -> None:
@@ -554,3 +718,120 @@ def _candidate(p: Paper, e: dict) -> Candidate:
     if p.candidates is None or cid not in p.candidates:
         raise LedgerError(f"{p.id} has no scout candidate {cid}")
     return p.candidates[cid]
+
+
+DISCOVERY_KINDS = (Kind.FIRST_PASS_IMPORTED, Kind.SCOUTS_PACKED, Kind.SCOUT_FINISHED, Kind.MATCHED,
+                   Kind.CHECK_SETTLED, Kind.CHECK_REOPENED, Kind.SCOUT_RULE_ADDED, Kind.SCOUT_RULE_DECLINED,
+                   Kind.FIND_DECIDED)
+
+
+def _apply_discovery(p: Paper, kind: Kind, e: dict) -> None:
+    from .discovery import finding_allowed
+
+    d = p.discovery = p.discovery or Discovery()
+    pid = p.id
+    decided = any(f.decision for f in d.finds.values())
+    if kind is Kind.FIRST_PASS_IMPORTED:
+        # Before the match only, since the checks a person settles were made against the first pass as it was.
+        if d.matched is not None:
+            raise LedgerError(f"{pid} is matched; its first pass can no longer be replaced")
+        d.first_pass = {"source": _need(e, "source"), "file": _need(e, "file"), "rows": int(_need(e, "rows"))}
+    elif kind is Kind.SCOUTS_PACKED:
+        s = e.get("scout")
+        if s not in SCOUTS:
+            raise LedgerError(f"scout must be one of {', '.join(SCOUTS)}")
+        if d.matched is not None:
+            raise LedgerError(f"{pid} is matched; its scouts can no longer be replaced")
+        d.packed[s] = _need(e, "prompt_version")
+        d.returned.pop(s, None)
+        d.errors.pop(s, None)
+        p.reopen_task.pop(s, None)
+    elif kind is Kind.SCOUT_FINISHED:
+        s = e.get("scout")
+        if s not in d.packed:
+            raise LedgerError(f"scout {s} of {pid} finished without being packed")
+        if e.get("status") not in ("done", "partial"):
+            raise LedgerError("returned status must be done or partial")
+        d.returned[s], d.errors[s] = e["status"], int(e.get("errors", 0))
+    elif kind is Kind.READING_REOPENED:
+        s = e["reader"]
+        if s not in d.packed:
+            raise LedgerError(f"scout {s} of {pid} is not packed; there is nothing to reopen")
+        if d.matched is not None:
+            raise LedgerError(f"{pid} is matched; a scout's reading cannot change after the match")
+        _need(e, "reason")
+        d.returned.pop(s, None)
+        d.errors.pop(s, None)
+        if str(e.get("task") or "").strip():
+            p.reopen_task[s] = e["task"]
+        else:
+            p.reopen_task.pop(s, None)
+    elif kind is Kind.MATCHED:
+        if p.stage is not Stage.READY_TO_MATCH and d.matched is None:
+            raise LedgerError(f"{pid} matched at stage {p.stage.value}; {p.next_action()}")
+        if any(c.settled for c in d.checks.values()) or decided:
+            raise LedgerError(f"{pid} has settled checks or decided finds; reopen them before matching again")
+        d.matched = _need(e, "counts")
+        d.checks = {c["id"]: Check(c["id"], c["kind"], str(c.get("page", "")), c.get("value", ""),
+                                   c.get("other", ""), c.get("note", "")) for c in e.get("checks", [])}
+        d.finds = {f["id"]: Find(f["id"], str(f.get("page", "")), f.get("material", ""), f.get("property", ""),
+                                 f.get("value", ""), list(f.get("scouts", [])), f.get("held_by"))
+                   for f in e.get("finds", [])}
+    elif kind is Kind.CHECK_SETTLED:
+        c = _check(p, e)
+        finding = _need(e, "finding")
+        if not finding_allowed(c.kind, finding):
+            from .discovery import FINDINGS, CheckKind
+            raise LedgerError(f"{c.id} is a {c.kind} check; its finding is one of "
+                              f"{', '.join(FINDINGS[CheckKind(c.kind)])}")
+        cause = Cause(_need(e, "cause"))
+        _need(e, "basis")
+        held = [f for f in d.finds.values() if f.held_by == c.id]
+        if c.settled:
+            if any(f.decision for f in held):
+                raise LedgerError(f"the user decided the find {c.id} holds; that decision stands on this finding")
+            c.previous.append(f"{c.finding}/{c.cause.value}")
+            if not (cause is Cause.RULE_UNCLEAR and c.cause is Cause.RULE_UNCLEAR):
+                c.rule, c.rule_declined = None, False
+        c.finding, c.cause = finding, cause
+    elif kind is Kind.CHECK_REOPENED:
+        c = _check(p, e)
+        _need(e, "reason")
+        if any(f.decision for f in d.finds.values() if f.held_by == c.id):
+            raise LedgerError(f"the user decided the find {c.id} holds; that decision stands on this finding")
+        if c.settled:
+            c.previous.append(f"{c.finding}/{c.cause.value}")
+        c.finding = c.cause = c.rule = None
+        c.rule_declined = False
+    elif kind in (Kind.SCOUT_RULE_ADDED, Kind.SCOUT_RULE_DECLINED):
+        c = _check(p, e)
+        if c.cause is not Cause.RULE_UNCLEAR:
+            raise LedgerError(f"{c.id} was not settled as rule_unclear")
+        if c.rule is not None:
+            raise LedgerError(f"{c.id} already has a rule outcome")
+        c.rule = _need(e, "rule" if kind is Kind.SCOUT_RULE_ADDED else "reason")
+        c.rule_declined = kind is Kind.SCOUT_RULE_DECLINED
+    elif kind is Kind.FIND_DECIDED:
+        fid = _need(e, "find")
+        if fid not in d.finds:
+            raise LedgerError(f"{pid} has no find {fid}")
+        f = d.finds[fid]
+        shown = d.shown(f)
+        if shown is None:
+            raise LedgerError(f"{fid} waits for check {f.held_by} to be settled on the page image")
+        if not shown:
+            raise LedgerError(f"{fid} was closed by check {f.held_by}: the value is not printed as the scout read it")
+        dec = FindDecision(_need(e, "decision"))
+        _need(e, "user_words")
+        if dec is FindDecision.NOT_RELEVANT:
+            _need(e, "reason")
+        if f.decision is not None:
+            f.previous.append(f.decision.value)
+        f.decision, f.reason, f.user_words = dec, e.get("reason", ""), e["user_words"]
+
+
+def _check(p: Paper, e: dict) -> Check:
+    cid = _need(e, "check")
+    if p.discovery is None or cid not in p.discovery.checks:
+        raise LedgerError(f"{p.id} has no check {cid}")
+    return p.discovery.checks[cid]

@@ -29,23 +29,21 @@ from parallax.state import Cause, Kind, LedgerError, Verdict
 
 SERVER_NAME = "parallax-mcp"
 INSTRUCTIONS = (
-    "parallax: two independent readers extract every printed value of a paper; a reviewer settles each disagreement "
-    "on the page image; every paper and disagreement is tracked until concluded. Setting up: ask the user where "
-    "projects should live (setup_location suggests Downloads) and what to name the project before new_project; "
-    "list_projects and use_extractor choose the extractor folder; add_papers enters PDFs where they sit, never "
-    "copied. Reader tools (reader_*) need the key "
-    "of one packet and touch only that packet. Reviewer tools: status, add_paper, pack (returns one key per reader), "
-    "compare, label_diff, items, misprints, show_item, show_items, settle, settle_many, reopen, file_paper, drop. "
-    "Order of work: items lists priority 1 (the values an assessment needs) first, then 2 "
-    "(properties that cross-check them), then 3 (the rest); settle every priority 1 item of a paper before "
-    "any other. The refining "
-    "loop: every disagreement settled as rule_unclear gets add_rule (or rule_outcome declined) "
-    "before the next paper is packed; amend_rule corrects or withdraws one; get_prompt before writing a rule; "
-    "scoreboard shows disagreement per prompt version; report writes a page for the user. "
-    "Never pass one reader's key, rows or findings to the "
-    "other reader. A scout (pack_scout) is a third reader that lists every property of a material printed with a "
-    "value, without the prompt's categories; filter_candidates links what the pair already has, and the user decides "
-    "every other candidate (candidates, decide_candidates). A candidate is never dropped on anyone else's word."
+    "parallax: the discovery pass. ORCHID's route reads a paper first (the first pass); two independent scouts then "
+    "read it, sealed from each other and from the first pass, and list every property printed with a value. The "
+    "three-way match sorts their rows: the same value at the same place is a passed cross-check; the same property "
+    "with another value is a conflict a reviewer settles on the page image; a value only one scout listed, or that "
+    "the scouts read differently, is settled on the image too; a value the first pass does not hold is a find the user "
+    "decides (keep, second_pass, not_relevant). Every paper and check is tracked until concluded. Setting up: ask the "
+    "user where projects should live (setup_location suggests Downloads) and what to name the project before "
+    "new_project; list_projects and use_extractor choose the extractor folder; add_papers enters PDFs where they sit, "
+    "never copied. Order of work for a paper: import_first_pass (an ORCHID literature record file), "
+    "pack_scouts (one key each for S1 and S2; start one parallax-discovery-scout per key, never give one scout the "
+    "other's key or rows, or any first-pass row), match, checks and show_check, settle_checks, then the refining "
+    "loop: every check settled as rule_unclear gets add_scout_rule (or scout_rule_declined) before the next paper "
+    "is packed; get_scouts_prompt before writing one. finds lists what the user decides, and decide_finds records "
+    "their words. Reader tools (reader_*) need the key of one packet and touch only that packet. The reader pair "
+    "(pack, compare, items, settle, file_paper) stays for a full second-pass reading; it is no longer the default."
 )
 IMAGE = "_image_png_b64"
 PROJECT: Path | None = None   # a standalone extractor folder given at start (--project), the older way
@@ -124,15 +122,19 @@ def list_projects() -> dict:
 
 
 def new_project(name: str, location: str | None = None, first_extractor: str = "main",
-                prompt_file: str | None = None, from_folder: str | None = None) -> dict:
+                prompt_file: str | None = None, from_folder: str | None = None,
+                profile: str | None = None) -> dict:
     """Start a project: a folder named name at the location, with its prompt and a first extractor folder. Ask the
     user for the location (suggest Downloads) and the project's name first. prompt_file: a prompt to start from
-    (default: the bundled oxide thermochemistry prompt). from_folder: an existing extraction folder (paper_list.csv
-    and papers/) whose PDFs are entered where they sit. The new extractor folder becomes the current one."""
+    (default: the bundled oxide thermochemistry prompt). profile: a bundled prompt by name instead of a file:
+    "oxide_thermochemistry", the full protocol (every printed value), or "orchid_entries", the short protocol (only
+    values with an ORCHID property code, nothing read off figures; cheaper, for when the ORCHID entries are all that
+    is needed). from_folder: an existing extraction folder (paper_list.csv and papers/) whose PDFs are entered where
+    they sit. The new extractor folder becomes the current one."""
     def run():
         global CURRENT
         loc = config.set_location(Path(location)) if location else config.require_location()
-        folder = pj.create_project(loc, name, Path(prompt_file) if prompt_file else None)
+        folder = pj.create_project(loc, name, Path(prompt_file) if prompt_file else None, profile=profile)
         ex = pj.create_extractor(folder, first_extractor, Path(from_folder) if from_folder else None)
         CURRENT = ex.root
         return {"project": str(folder), "extractor": str(ex.root), "papers": len(ex.papers()),
@@ -254,7 +256,7 @@ def reader_brief(key: str, part: int = 1) -> dict:
                     "task": pk.meta.get("extend_task", ""),
                     "rows_in_file": len(pk.output.read_text(encoding="utf-8").splitlines())}
                    if adding else {}),
-                "working_note": pj.WORKING_NOTE}
+                "working_note": pk.working_note}
     return _call(run)
 
 
@@ -352,7 +354,8 @@ def reader_finish(key: str, status: Literal["done", "partial"], note: str = "") 
     """End your reading. done needs 0 rows with errors, every page that holds a figure viewed with reader_page_image,
     and a row citing every figure the paper prints (a `figure only` row for a figure with nothing to read); partial
     needs a note saying what is left. After this your rows cannot be changed. The note also gives the reason for
-    every WARN the checker left."""
+    every WARN the checker left. In the ORCHID-entries protocol done needs instead every page viewed and a note that
+    names each table and figure without a row and what it holds."""
     def run():
         p, pk = _reader(key)
         return pj.finish(p, pk, status, note)
@@ -432,8 +435,8 @@ def show_candidates(ids: list[str]) -> dict:
                 raise pj.ProjectError(f"{paper} has no scout candidate {cid}")
             entry = dict(row)
             if len(images) < 8:
-                crop = p.page_crop(paper, int(pj.checker.page_of(row["location"]) or 0), str(row["value_printed"]),
-                                   row["quote"])
+                crop = p.page_crop(paper, int(pj.checker.page_of(row.get("location")) or 0),
+                                   str(row.get("value_printed", "")), row.get("quote", ""))
                 if crop:
                     images.append(base64.b64encode(crop).decode())
                     entry["crop_image"] = len(images)
@@ -454,7 +457,8 @@ def decide_candidates(candidates: list[str], decision: Literal["relevant", "not_
     return _call(lambda: _project().decide_candidates(candidates, decision, user_words, by, reason))
 
 
-def reopen_reading(paper: str, reader: Literal["A", "B", "S"], reason: str, by: str, task: str = "") -> dict:
+def reopen_reading(paper: str, reader: Literal["A", "B", "S", "S1", "S2"], reason: str, by: str,
+                   task: str = "") -> dict:
     """Before the comparison, let one reader go on with its own reading: fix rows the check names, read what a
     partial reading left, or resume a reading whose agent stopped before finishing (its session ended). Returns a
     new key for that reader only (the old one stops working). Start a fresh parallax-reader with just the key; the
@@ -463,7 +467,8 @@ def reopen_reading(paper: str, reader: Literal["A", "B", "S"], reason: str, by: 
 
     reader S reopens the scout the same way (start a fresh parallax-scout with key_S), at any time until the user
     has decided one of its candidates; candidates already filtered are set aside and filter_candidates runs again
-    when the scout has finished.
+    when the scout has finished. Readers S1 and S2 are the discovery pass's two scouts, reopened until the match
+    (start a fresh parallax-discovery-scout with the new key).
 
     task is optional and is the one thing the reader is told about why it was reopened: its brief shows it beside
     its earlier note. Without it a reader reopened for missing material does not know what is missing and finishes
@@ -552,23 +557,20 @@ def misprints(paper: str) -> dict:
 
 
 def items(paper: str, include_settled: bool = False) -> dict:
-    """The disagreements of a paper: id, priority, page, printed number, kind, and verdict once settled. They come
-    in the order of work: priority 1 (what an assessment needs) first, then 2 (properties that cross-check it), then
-    3 (the rest). settle refuses a priority 2 or 3 item while a priority 1 item of the paper is open."""
+    """The disagreements of a paper: id, page, printed number, kind, and verdict once settled."""
     def run():
         p = _project()
-        pp, pri = p.ledger.paper(paper), p.item_priorities(paper)
+        pp = p.ledger.paper(paper)
         return {"paper": paper, "stage": pp.stage.value,
-                "open_by_priority": {str(n): sum(1 for i in pp.items.values() if pri[i.id] == n and not i.settled)
-                                     for n in (1, 2, 3)},
+                "open": sum(not i.settled for i in pp.items.values()),
                 "items": [
-            {"id": i.id, "priority": pri[i.id], "page": i.page, "value": i.value,
+            {"id": i.id, "page": i.page, "value": i.value,
              **({"value_B": i.value_b} if i.value_b else {}),
              "status": i.status,
              "verdict": i.verdict.value if i.verdict else None, "cause": i.cause.value if i.cause else None,
              "rule": i.rule, **({"previous": i.previous} if i.previous else {}),
              **({"changed_after_filing": True} if i.changed_after_filing else {})}
-            for i in sorted(pp.items.values(), key=lambda i: (pri[i.id], i.id))
+            for i in sorted(pp.items.values(), key=lambda i: i.id)
             if include_settled or not i.settled or not i.learned],
             **({"stale_output": pp.stale_output} if pp.stale_output else {}),
             **(_misprint_note(p, paper) if pp.compared is not None else {})}
@@ -634,7 +636,6 @@ def settle_many(items: list[str], verdict: Literal["A", "B", "both", "neither"],
         if not items or len(set(items)) != len(items):
             raise pj.ProjectError("give each item once")
         p = _project()
-        p.priority_gate(items)
         for item in items:
             p.ledger.allowed(Kind.SETTLED, item.rsplit("-", 1)[0], by, item=item, verdict=verdict, cause=cause,
                              basis=basis, note=note)
@@ -658,7 +659,6 @@ def settle(item: str, verdict: Literal["A", "B", "both", "neither"],
     def run():
         Verdict(verdict), Cause(cause)
         p = _project()
-        p.priority_gate([item])
         p.ledger.record(Kind.SETTLED, item.rsplit("-", 1)[0], by, item=item, verdict=verdict, cause=cause,
                         basis=basis, note=note)
         pp = p.ledger.paper(item.rsplit("-", 1)[0])
@@ -765,6 +765,18 @@ def file_paper(paper: str, output: str, by: str) -> dict:
     return _call(run)
 
 
+def unfile(paper: str, reason: str, user_words: str, by: str) -> dict:
+    """Take a filed paper back so it can be filed again from a changed settle file. For a change the user decided
+    after filing, on a paper with no settled item that reopen could change. user_words is what the user said; the
+    filed rows stay as the stale output until the paper is filed again."""
+    def run():
+        p = _project()
+        p.ledger.record(Kind.UNFILED, paper, by, reason=reason, user_words=user_words)
+        pp = p.ledger.paper(paper)
+        return {"paper": paper, "stage": pp.stage.value, "next": pp.next_action()}
+    return _call(run)
+
+
 def _registry(orchid_data: str = "", decisions: bool = True):
     from parallax import orchid_export as ox
     root = config.orchid_data(orchid_data or None)
@@ -781,7 +793,7 @@ def _filed_rows(papers: list[str] | None = None) -> tuple[list[dict], list[str]]
     rows: list[dict] = []
     done = []
     for pp in p.ledger.papers.values():
-        if pp.filed is None or (papers and pp.id not in papers):
+        if pp.filed is None or pp.dropped is not None or (papers and pp.id not in papers):
             continue
         path = Path(pp.filed)
         if not path.exists():
@@ -876,15 +888,166 @@ def drop(paper: str, reason: str, by: str) -> dict:
     return _call(run)
 
 
+def withdraw(paper: str, replaced_by: str, reason: str, by: str) -> dict:
+    """Withdraw a filed paper that another listed paper replaces (a better copy of the same article, read anew). Its
+    rows file and history stay; it is closed and left out of every export. Only on the user's word."""
+    def run():
+        p = _project()
+        p.ledger.record(Kind.WITHDRAWN, paper, by, replaced_by=replaced_by, reason=reason)
+        pp = p.ledger.paper(paper)
+        return {"paper": paper, "stage": pp.stage.value, "replaced_by": pp.replaced_by, "kept": pp.filed}
+    return _call(run)
+
+
+# ---------------------------------------------------------------- the discovery pass
+def import_first_pass(paper: str, path: str, by: str) -> dict:
+    """Enter the first pass of a paper: an ORCHID record file (orchid-data literature records, .jsonl, .jsonl.gz or
+    systems/<SYS>.json, matched by the paper's DOI). The file is read as it is and never changed; its rows are kept
+    in first_pass/<paper>.jsonl. A file of another paper, or one naming a page the PDF lacks, is refused.
+    Importing again replaces the first pass until the paper is matched."""
+    return _call(lambda: _project().import_first_pass(paper, Path(path), by))
+
+
+def pack_scouts(paper: str) -> dict:
+    """Build the sealed packets of the two scouts, S1 and S2, and return one key for each. Each scout gets the
+    scouts' prompt and the paper, never the other scout's rows and never the first pass. Start one
+    parallax-discovery-scout agent per key with that key only. Refused while a check settled as rule_unclear waits
+    for its scout rule."""
+    def run():
+        p = _project()
+        keys = p.pack_scouts(paper)
+        return {"paper": paper, "scouts_prompt_version": p.scouts_version(), "key_S1": keys["S1"],
+                "key_S2": keys["S2"], "next": p.ledger.paper(paper).next_action()}
+    return _call(run)
+
+
+def match(paper: str) -> dict:
+    """After both scouts finished with 0 errors and the first pass is imported, pair the scouts' rows, hold each
+    against the first pass, and list the checks to settle on the page image (conflict, scout_conflict,
+    single_scout, first_pass_only) and the finds the user decides. A partial scout is refused; reopen_reading it."""
+    return _call(lambda: _project().match(paper))
+
+
+def checks(paper: str, include_settled: bool = False) -> dict:
+    """The checks of a matched paper: id, kind, page, the value (and the other value of a conflict), a note, and the
+    finding once settled. The findings each kind allows: conflict first_pass, scout, both, neither; scout_conflict
+    S1, S2, both, neither; single_scout and first_pass_only present, absent."""
+    def run():
+        p = _project()
+        pp = p.ledger.paper(paper)
+        d = pp.discovery
+        if d is None or d.matched is None:
+            raise pj.ProjectError(f"{paper} is not matched yet")
+        return {"paper": paper, "stage": pp.stage.value, "next": pp.next_action(), "counts": d.matched,
+                "open": sum(not c.settled for c in d.checks.values()),
+                "checks": [{"id": c.id, "kind": c.kind, "page": c.page, "value": c.value,
+                            **({"other": c.other} if c.other else {}), "note": c.note, "finding": c.finding,
+                            "cause": c.cause.value if c.cause else None, "rule": c.rule,
+                            **({"previous": c.previous} if c.previous else {})}
+                           for c in sorted(d.checks.values(), key=lambda c: c.id)
+                           if include_settled or not c.settled or not c.learned],
+                **(_misprint_note(p, paper))}
+    return _call(run)
+
+
+def show_check(check: str) -> dict:
+    """One check: the scout rows and first-pass rows behind it, and crops of the page image where each sits (found
+    by its quote, then by the number)."""
+    def run():
+        import base64
+        p = _project()
+        out = p.check_rows(check)
+        paper = check.rsplit("-", 1)[0]
+        rows = [r for r in out["scouts"].values() if r] + out["first_pass"]
+        crops = []
+        for r in rows:
+            value = str(r.get("value_printed") or r.get("value") or "")
+            c = p.page_crop(paper, int(out["page"] or 0), pj.sc.value_number(value) or value, r.get("quote", ""))
+            if c and c not in crops and len(crops) < 4:
+                crops.append(c)
+        if crops:
+            out["crops"] = f"{len(crops)} image(s), scouts' rows first, then the first pass"
+            out[IMAGE] = [base64.b64encode(c).decode() for c in crops]
+        else:
+            out["crop"] = "not found in the text layer; view the page with zoom"
+        return out
+    return _call(run)
+
+
+def settle_checks(checks: list[str], finding: str,
+                  cause: Literal["rule_unclear", "reader_slip", "text_layer", "pairing_artifact", "misprint"],
+                  basis: str, by: str, note: str = "") -> dict:
+    """Settle one or more checks of one class on the page image with one finding, cause and basis; each is recorded
+    as its own event, and if any would be refused none is. finding must be one the check's kind allows (see checks).
+    cause rule_unclear means the scouts' instructions did not say: a scout rule (add_scout_rule) or a declined reason
+    must follow before the next paper is packed. basis: what was looked at (page, table, crop). by: who decided."""
+    return _call(lambda: _project().settle_checks(checks, finding, cause, basis, by, note))
+
+
+def reopen_check(check: str, reason: str, by: str) -> dict:
+    """Undo the finding of a check so it can be settled again; the reason is kept in the ledger. Refused once the
+    user has decided the find it holds."""
+    return _call(lambda: _project().reopen_check(check, reason, by))
+
+
+def add_scout_rule(title: str, text: str, by: str, checks: list[str] | None = None, basis: str = "") -> dict:
+    """The refining loop of the discovery pass writes a new numbered rule in the scouts' prompt for checks settled as
+    rule_unclear, so the next paper's scouts do not split on it. Read get_scouts_prompt first. The prompt before the
+    change is kept in prompt/history/scouts-<version>.md."""
+    return _call(lambda: _project().add_scout_rule(title, text, checks or [], by, basis))
+
+
+def scout_rule_declined(check: str, reason: str, by: str) -> dict:
+    """Record why no scout rule is written for a check settled as rule_unclear; it closes the loop for that check."""
+    return _call(lambda: _project().decline_scout_rule(check, reason, by))
+
+
+def get_scouts_prompt() -> dict:
+    """The scouts' prompt of this project, its version and the rules the loop added to it."""
+    def run():
+        p = _project()
+        path = p.scouts_prompt()
+        log = p.prompt_dir / "scout_rules.jsonl"
+        lines = log.read_text(encoding="utf-8").splitlines() if log.exists() else []
+        return {"scouts_prompt_version": p.scouts_version(), "prompt": path.read_text(encoding="utf-8"),
+                "loop_rules": [json.loads(x) for x in lines if x.strip()]}
+    return _call(run)
+
+
+def finds(paper: str, include_decided: bool = False) -> dict:
+    """The values the scouts found that the first pass does not hold, grouped by property, each with its material,
+    value, page, quote and the scouts that listed it. Give the user the groups to decide. A find a check still
+    holds is not listed until that check is settled."""
+    def run():
+        p = _project()
+        pp = p.ledger.paper(paper)
+        return {"paper": paper, "stage": pp.stage.value, "next": pp.next_action(),
+                "groups": p.find_groups(paper, include_decided),
+                "open": len(pp.discovery.open_finds()),
+                "held_by_checks": sum(pp.discovery.shown(f) is None for f in pp.discovery.finds.values())}
+    return _call(run)
+
+
+def decide_finds(finds: list[str], decision: Literal["keep", "second_pass", "not_relevant"], user_words: str,
+                 by: str, reason: str = "") -> dict:
+    """Record the USER's decision on finds; no one else decides. keep: wanted as read. second_pass: wanted, read
+    again by a full reading for that property. not_relevant needs a reason. user_words is what the user said, copied
+    into the ledger. All are checked first; if any would be refused, none is recorded."""
+    return _call(lambda: _project().decide_finds(finds, decision, user_words, by, reason))
+
+
 READER_TOOLS = [reader_brief, reader_page_text, reader_page_image, reader_digitise, reader_write_rows, reader_fix_rows,
                 reader_read_rows,
                 reader_write_misprints, reader_check, reader_finish]
 PROJECT_TOOLS = [setup_location, list_projects, new_project, new_extractor, use_extractor, add_papers]
+DISCOVERY_TOOLS = [import_first_pass, pack_scouts, match, checks, show_check, settle_checks, reopen_check,
+                   add_scout_rule, scout_rule_declined, get_scouts_prompt, finds, decide_finds]
 REVIEWER_TOOLS = [status, add_paper, pack, pack_scout, filter_candidates, candidates, show_candidates,
                   decide_candidates, reopen_reading, extend_reading, compare, label_diff, items, misprints, show_item,
                   show_items, settle, settle_many, reopen, add_rule, amend_rule, rule_outcome,
-                  get_prompt, scoreboard, report, file_paper, phase_labels, map_phases, export_orchid, drop]
-TOOLS = READER_TOOLS + PROJECT_TOOLS + REVIEWER_TOOLS
+                  get_prompt, scoreboard, report, file_paper, unfile, phase_labels, map_phases, export_orchid, drop,
+                  withdraw]
+TOOLS = READER_TOOLS + PROJECT_TOOLS + DISCOVERY_TOOLS + REVIEWER_TOOLS
 
 
 # ---------------------------------------------------------------- MCP stdio protocol

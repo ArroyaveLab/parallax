@@ -12,6 +12,10 @@ printed with a value, so values nobody asked for are not lost. Each of its candi
 for a person to decide; nothing is dropped without that decision, and a relevant one becomes a prompt rule
 (see [The scout](#the-scout-a-third-reader-for-values-nobody-asked-for)).
 
+Since 0.7.0 the default is the discovery pass (see [The discovery pass](#the-discovery-pass-070)): a first-pass
+extraction, such as ORCHID's records of the paper, is cross-checked by two sealed scouts, and the values it missed
+are found. The reader pair stays for a full second reading.
+
 Named for the shift between two views of one object: the readings are the two views, and their difference is what
 gets measured.
 
@@ -269,15 +273,39 @@ Until 0.5.0 a figure got one `figure only` row and its points were never read. N
   a comma read as a thousands separator only when the paper prints decimal points elsewhere; a pure element needs no
   stated unit basis.
 
-## Priority passes (0.6.2)
+## The discovery pass (0.7.0)
 
-Every row gets a priority from the reader's own labels: 1 the values an assessment needs (any ORCHID property code
-other than a lattice or volume value, and the thermodynamic topics), 2 material properties that cross-check
-thermodynamic results (lattice parameters, molar volume, bulk modulus, density, thermal expansion), 3 adjacent
-information (hardness, grain size and the like, samples and method settings). Nothing is dropped, only ordered.
-`compare` counts the disagreements by priority, `items` lists priority 1 first with `open_by_priority`, and `settle`
-and `settle_many` refuse a priority 2 or 3 item while a priority 1 item of the same paper is open. A second look at a
-settled item is always allowed.
+A first pass reads the paper: ORCHID's literature records of it (orchid-data `literature/orchid-literature.jsonl.gz`
+or `systems/<SYS>.json`, matched by the paper's DOI). parallax imports those rows as they are (`first_pass.py`, never
+changing ORCHID's format). Two scouts, S1 and S2, then read the whole paper, each in its own sealed packet, never
+seeing the other's rows or the first pass, and list every property printed with a value, figures included. The
+match (`discovery.py`) sorts what they found:
+
+| What the match finds | What happens |
+|---|---|
+| the same value at the same place in the first pass | the cross-check passed; nothing to do |
+| the same property at the same place, another value | a `conflict`, settled on the page image |
+| the two scouts read one place differently | a `scout_conflict`, settled on the page image |
+| one scout lists a value the first pass lacks | a `single_scout` check, settled before the user sees it |
+| a first-pass value neither scout lists | a `first_pass_only` check: the first pass is cross-checked too |
+| both scouts list a value the first pass lacks | a find; the user decides keep, second_pass or not_relevant |
+
+A check settled as `rule_unclear` (the scouts' instructions did not say) becomes a numbered rule in the project's
+`prompt/SCOUTS.md`, or a written reason for none, before the next paper's scouts are packed. Every step is an event
+in the ledger; `discovery/<paper>.jsonl` holds each line of the match with its rows, finding and decision.
+
+MCP tools, in order: `import_first_pass`, `pack_scouts`, `match`, `checks`, `show_check`, `settle_checks`,
+`reopen_check`, `add_scout_rule` or `scout_rule_declined` (with `get_scouts_prompt`), `finds`, `decide_finds`. The
+scouts are `.claude/agents/parallax-discovery-scout.md`, the reviewer `.claude/agents/parallax-discovery-reviewer.md`.
+
+Also in 0.7.0: the priority tiers of 0.6.2 (settle the assessment values first) are removed; a short protocol
+(`profile="orchid_entries"`, only the values ORCHID has a property code for) beside the full one; calculated figure
+markers that name their calculation; a filed paper extended by both readers and filed again; and
+`parallax.local_reader`, which drives a reading through an OpenAI-compatible model server, so far tested only
+against a stand-in server.
+
+The discovery pass is tested on generated papers and one ORCHID release paper; it has not yet been run end to end on
+a real paper. Matching by property and place is a first version.
 
 ## ORCHID test notes (0.6.1)
 
@@ -327,6 +355,9 @@ settled item is always allowed.
 | `src/parallax/config.py` | the settings file: where projects live, names of projects and extractor folders |
 | `src/parallax/project.py` | projects, extractor folders, PDFs in place, sealed packets and keys, the loop |
 | `src/parallax/profiles/` | the bundled prompt, oxide thermochemistry and Fe-Mn-Ga (rules 1 to 214) |
+| `src/parallax/first_pass.py` | reads ORCHID literature records into first-pass rows |
+| `src/parallax/discovery.py` | the three-way match of two scouts and the first pass |
+| `src/parallax/local_reader.py` | a reading driven through an OpenAI-compatible model server |
 | `src/parallax/compare.py` | pairs the two readings by page and printed number |
 | `src/parallax/rows.py` | the row checker; it also runs on its own as `check_rows.py`, so it imports nothing from parallax |
 | `src/parallax/orchid_export.py` | settled rows to ORCHID type B records, with the gaps listed |
@@ -336,12 +367,13 @@ settled item is always allowed.
 | `src/parallax/cli.py` | the commands above |
 | `src/parallax_mcp/server.py` | parallax-mcp |
 | `.claude/agents/parallax-reader.md`, `parallax-scout.md`, `parallax-reviewer.md` | the reader, scout and reviewer agents |
+| `.claude/agents/parallax-discovery-scout.md`, `parallax-discovery-reviewer.md` | the discovery pass's agents |
 | `examples/walkthrough.ipynb` | one round with two readers and a scout, the user's decision on the scout's candidate, and a refined second round on a generated paper, with its outputs; rebuilt and run by `scripts/build_walkthrough.py` (needs `pip install -e .[notebook]`) |
 | `tests/` | planted cases for the checker (on a generated PDF), the comparison, the ledger, the commands and the server |
 
 ## Status
 
-Version 0.6.2 (2026-12) settles the values an assessment needs first (priority passes). Version 0.6.1 answers the notes of a one-paper ORCHID test: evidence classes, registry paper labels, exported phase compositions, misprints shown to the reviewer and a reviewer agent. Version 0.6.0 comes from the Fe-Mn-Ga rounds: rules 192 to 214, figure points of unstated origin, a
+Version 0.7.0 (2026-12) adds the discovery pass and makes it the default: a first pass cross-checked by two sealed scouts, the priority tiers removed. Version 0.6.2 settles the values an assessment needs first (priority passes). Version 0.6.1 answers the notes of a one-paper ORCHID test: evidence classes, registry paper labels, exported phase compositions, misprints shown to the reviewer and a reviewer agent. Version 0.6.0 comes from the Fe-Mn-Ga rounds: rules 192 to 214, figure points of unstated origin, a
 locked ledger for many agents at once, and reopened readings told what to read. Version 0.5.0 reads figures and checks the phases of a state: values read off a figure with a pixel grid
 and their calibration, phase labels mapped to ORCHID's phase registry, and warnings for a composition, a single
 phase or an unprinted phase word where the phases of a state belong. The figure and phase tools are checked on one

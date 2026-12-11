@@ -100,6 +100,35 @@ def test_filed_and_dropped_papers_are_closed(tmp_path):
         lg.record(Kind.PACKED, "P2", "parallax", reader="A", prompt_version="v1")
 
 
+def test_a_filed_paper_is_withdrawn_only_for_a_listed_replacement(tmp_path):
+    lg = to_compare(tmp_path)
+    lg.record(Kind.COMPARED, "P1", "parallax", counts={"agreed": 10}, items=[])
+    lg.record(Kind.FILED, "P1", "Opus", output="o.jsonl")
+    with pytest.raises(LedgerError, match="only rule events"):
+        lg.record(Kind.DROPPED, "P1", "Michael", reason="better copy")
+    with pytest.raises(LedgerError, match="P9 is not listed"):
+        lg.record(Kind.WITHDRAWN, "P1", "Michael", reason="better copy", replaced_by="P9")
+    with pytest.raises(LedgerError, match="itself"):
+        lg.record(Kind.WITHDRAWN, "P1", "Michael", reason="better copy", replaced_by="P1")
+    lg.record(Kind.LISTED, "P1P", "parallax")
+    with pytest.raises(LedgerError, match="needs reason"):
+        lg.record(Kind.WITHDRAWN, "P1", "Michael", replaced_by="P1P")
+    lg.record(Kind.WITHDRAWN, "P1", "Michael", reason="publisher copy", replaced_by="P1P")
+    p = Ledger(tmp_path / "ledger.jsonl").paper("P1")
+    assert p.stage is Stage.DROPPED and p.replaced_by == "P1P"
+    assert p.filed == "o.jsonl"        # the history stays; only the export leaves it out
+    assert "P1P" in p.dropped and "publisher copy" in p.dropped
+    with pytest.raises(LedgerError, match="was dropped"):
+        lg.record(Kind.RULE_DECLINED, "P1", "Opus", item="x", reason="y")
+
+
+def test_only_a_filed_paper_is_withdrawn(tmp_path):
+    lg = to_compare(tmp_path)
+    lg.record(Kind.LISTED, "P2", "parallax")
+    with pytest.raises(LedgerError, match="not filed; drop"):
+        lg.record(Kind.WITHDRAWN, "P1", "Michael", reason="r", replaced_by="P2")
+
+
 def test_a_tampered_ledger_is_refused_on_load(tmp_path):
     lg = to_compare(tmp_path)
     lg.record(Kind.COMPARED, "P1", "parallax", counts={"agreed": 10}, items=ITEMS)

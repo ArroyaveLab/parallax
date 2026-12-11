@@ -580,3 +580,25 @@ def test_the_link_kind_is_recorded_and_shown(project):
     call("decide_candidates", candidates=["T001-S1"], decision="not_covered", user_words="another value", by="Opus")
     c = Ledger(project / "ledger.jsonl").paper("T001").candidates["T001-S1"]
     assert c.covered_by == [] and c.match_kind == ""
+
+
+def test_a_candidate_without_a_quote_is_listed(project):
+    """P079: a scout row resting on the page image has quote_unusable and no quote key; listing it raised KeyError."""
+    keys, _ = call("pack", paper="T001")
+    ks, _ = call("pack_scout", paper="T001")
+    for k in (keys["key_A"], keys["key_B"]):
+        call("reader_write_rows", key=k, rows=[row(1)])
+        call("reader_finish", key=k, status="done")
+    why = "the text layer shows garbled Cyrillic here; value read from the page image"
+    bare = srow(1, "LuPO4", "heat capacity at 298 K", "101.7", "J/(mol K)", "") | {"quote_unusable": why}
+    del bare["quote"]
+    call("reader_write_rows", key=ks["key_S"], rows=[bare])
+    call("compare", paper="T001")
+    call("reader_finish", key=ks["key_S"], status="done")
+    call("filter_candidates", paper="T001")
+    out, _ = call("candidates", paper="T001")
+    assert "error" not in out, out
+    shown = [c for g in out["groups"] for c in g["candidates"]]
+    assert shown and why in shown[0]["quote"]
+    one, _ = call("show_candidates", ids=[shown[0]["id"]])
+    assert "error" not in one, one

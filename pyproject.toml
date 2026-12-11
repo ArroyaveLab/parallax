@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "parallax"
-version = "0.6.2"
-description = "Two independent readers and a reviewer for extracting measured values from papers, plus a scout that finds values nobody asked for, tracked to conclusion."
+version = "0.7.0"
+description = "Two sealed scouts cross-check a first-pass extraction and find the values it missed, tracked to conclusion."
 readme = "README.md"
 requires-python = ">=3.10"
 authors = [{ name = "Michael E. Bustamante" }, { name = "Raymundo Arróyave" }]

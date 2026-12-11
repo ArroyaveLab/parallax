@@ -12,7 +12,7 @@ reader, never what is usual, never what another paper says.
    is the current one. Every later call writes into that folder.
 2. For each paper: `status` shows its stage. When both readers have finished and it is not yet compared, call
    `compare`. Read `get_prompt` once before the first settlement, so a verdict follows the prompt the readers had.
-3. `items` lists the disagreements, priority 1 first. Settle every priority 1 item of a paper before any other.
+3. `items` lists the disagreements.
    For each, `show_item` (or `show_items` for a run of similar ones) and look at the crop of the page. Then `settle`:
    - verdict: `A`, `B`, `both` (each reading is true to the page) or `neither` (both are wrong; say what the page
      prints in `note`);

@@ -33,14 +33,18 @@ import pymupdf
 
 from . import compare as cmp
 from . import config, render
+from . import discovery as dv
+from . import first_pass as fp
 from . import rows as checker
 from . import scout as sc
-from .state import Cause, Decision, Kind, Ledger, LedgerError, Reader, Stage
+from .state import SCOUTS, Cause, Decision, FindDecision, Kind, Ledger, LedgerError, Reader, Stage
 
 RULE_START = re.compile(r"^(\d+)\. \*\*")
 PAPER_COLUMNS = ["order", "ledger_id", "set", "file", "doi", "pages", "title", "remark", "path", "sha256"]
 PROFILES = Path(__file__).resolve().parent / "profiles"
 SCOUT_PROFILE = PROFILES / "scout"
+DISCOVERY_SCOUT_PROFILE = PROFILES / "discovery_scout"
+SCOUTS_PROMPT, SCOUTS_EXAMPLES = "SCOUTS.md", "scouts_example_rows.jsonl"
 DEFAULT_PROFILE = "oxide_thermochemistry"
 WORKING_NOTE = """\
 # How you work in this run
@@ -62,6 +66,30 @@ There is no volume limit. A value is a value: every printed number gets its row,
 the effort it takes is never a reason to stop or to finish as partial. Write a long table in batches of about 50 rows
 per `reader_write_rows` call and go on until its last line. `partial` is only for a reading the system cuts off; a
 partial reading is reopened and you go on until it is done. The comparison refuses a partial reading.
+"""
+ENTRIES_NOTE = """\
+# How you work in this run
+
+You work only through the parallax reader tools, with the key you were given:
+- copying a quote: `reader_page_text` (copy quotes from it exactly)
+- viewing a page: `reader_page_image` (zoom and clip for small print)
+- writing rows: `reader_write_rows`; misprints: `reader_write_misprints`
+- checking: `reader_check`, until it reports 0 rows with errors
+- fixing the rows it names: `reader_fix_rows`, by line number (replace or delete); never resend the whole file
+- the end of the work: `reader_finish`, with status done or partial
+There is no other reader's work, no settled file and no earlier reading for you to see.
+
+This reading follows the ORCHID-entries protocol of the prompt below: the values an assessment needs. Where your own
+instructions say that every printed number gets a row and that every figure marker is read, they mean, in this
+reading, every value the prompt below writes: a value with an ORCHID property code, or a calorimetric value the
+prompt lists under code NONE. Any other value gets no row. A figure is read with `reader_digitise` only where it
+shows such a value that is printed nowhere else. View every page all the same; an entry can sit in any table,
+caption, figure or sentence.
+
+Inside that scope there is no volume limit. Every entry of every table gets its row, also in a table of hundreds of
+lines; write a long table in batches of about 50 rows per `reader_write_rows` call and go on until its last line.
+`partial` is only for a reading the system cuts off. Your finishing note names each table and figure you wrote no
+row for and what it holds; `reader_finish` refuses done until it does.
 """
 EXTRACTOR_README = """\
 # {name}
@@ -116,6 +144,24 @@ def clean_rule_words(title: str, text: str) -> tuple[str, str]:
     return title, text
 
 
+def _with_rule(prompt: str, title: str, text: str) -> tuple[int, str]:
+    """The prompt with a new numbered rule after its last one, and the rule's number."""
+    lines = prompt.split("\n")
+    starts = [(int(m.group(1)), i) for i, x in enumerate(lines) if (m := RULE_START.match(x))]
+    if not starts:
+        raise ProjectError("the prompt has no numbered rules to extend")
+    last, at = max(starts)
+    # Right after the last rule's own lines (its indented continuation), before any paragraph that follows it.
+    end = at + 1
+    while end < len(lines) and lines[end].strip() and lines[end][:1] in (" ", "\t"):
+        end += 1
+    number = last + 1
+    head = f"{number}. "
+    body = textwrap.fill(f"**{title.strip()}** {' '.join(text.split())}", width=120,
+                         initial_indent=head, subsequent_indent=" " * len(head), break_on_hyphens=False)
+    return number, "\n".join(lines[:end] + body.split("\n") + lines[end:])
+
+
 def _jsonl(path: Path) -> list[dict]:
     return [json.loads(x) for x in path.read_text(encoding="utf-8").splitlines() if x.strip()] if path.exists() else []
 
@@ -149,14 +195,26 @@ def verified(path: Path, sha: str) -> Path:
 
 
 # ---------------------------------------------------------------- projects
+def reader_profiles() -> list[str]:
+    """The bundled reader prompts a project can start from."""
+    return sorted(p.name for p in PROFILES.iterdir() if (p / "PROMPT.md").exists()
+                  and p not in (SCOUT_PROFILE, DISCOVERY_SCOUT_PROFILE))
+
+
 def create_project(location: Path, name: str, prompt: Path | None = None, examples: Path | None = None,
-                   description: str = "") -> Path:
-    """A new project folder at location/name with its prompt: the given file, or the bundled default profile."""
+                   description: str = "", profile: str | None = None) -> Path:
+    """A new project folder at location/name with its prompt: the given file, a bundled profile by name, or the
+    default profile."""
     folder = config.project_folder(name, Path(location))
     if (folder / config.PROJECT_FILE).exists():
         raise ProjectError(f"{folder} is already a parallax project")
+    if profile and prompt is not None:
+        raise ProjectError("give a prompt file or a profile, not both")
+    if profile and profile not in reader_profiles():
+        raise ProjectError(f"no profile {profile!r}; the profiles are {', '.join(reader_profiles())}")
     if prompt is None:
-        prompt, examples = PROFILES / DEFAULT_PROFILE / "PROMPT.md", PROFILES / DEFAULT_PROFILE / "example_rows.jsonl"
+        prompt = PROFILES / (profile or DEFAULT_PROFILE) / "PROMPT.md"
+        examples = prompt.with_name("example_rows.jsonl")
     if not Path(prompt).exists():
         raise ProjectError(f"{prompt} does not exist")
     (folder / "prompt").mkdir(parents=True, exist_ok=True)
@@ -211,6 +269,16 @@ class Packet:
         if self.meta.get("pdf"):
             return verified(Path(self.meta["pdf"]), self.meta.get("sha256", ""))
         return self.folder / "papers" / self.paper_list["file"]  # packets made before PDFs stayed in place
+
+    @property
+    def scope(self) -> str | None:
+        """The protocol this reading follows, from the prompt the packet was packed with."""
+        prompt = self.folder / "PROMPT.md"
+        return checker.prompt_scope(prompt.read_text(encoding="utf-8")) if prompt.exists() else None
+
+    @property
+    def working_note(self) -> str:
+        return ENTRIES_NOTE if self.scope == checker.ORCHID_ENTRIES else WORKING_NOTE
 
     @property
     def output(self) -> Path:
@@ -362,7 +430,7 @@ class Extraction:
         if rec is None:
             raise ProjectError(f"{paper} is not entered; add the paper first")
         learning = [(ex, p) for ex in self.siblings() for p in ex.ledger.papers.values()
-                    if p.stage in (Stage.LEARNING, Stage.DECIDING)]
+                    if p.discovery is None and p.stage in (Stage.LEARNING, Stage.DECIDING)]
         if learning:
             def waiting(p):
                 if p.stage is Stage.LEARNING:
@@ -375,6 +443,25 @@ class Extraction:
         version = self.prompt_version()
         event = Kind.SCOUT_PACKED if scout else Kind.PACKED
         self.ledger.allowed(event, paper, "parallax", **({} if scout else {"reader": label}), prompt_version=version)
+        # The reader gets the prompt as it was at packing, even if a rule is added before it finishes. The scout never
+        # gets the project's prompt: it reads for any value, not for the prompt's categories.
+        if scout:
+            own, own_examples = self.prompt_dir / "SCOUT.md", self.prompt_dir / "scout_example_rows.jsonl"
+            files = [(own if own.exists() else SCOUT_PROFILE / "PROMPT.md", "PROMPT.md"),
+                     (own_examples if own_examples.exists() else SCOUT_PROFILE / "example_rows.jsonl",
+                      "example_rows.jsonl")]
+        else:
+            files = [(self.prompt_dir / n, n) for n in ("PROMPT.md", "example_rows.jsonl")
+                     if (self.prompt_dir / n).exists()]
+        key, kept = self._new_packet(paper, label, rec, pdf, version, files)
+        self.ledger.record(event, paper, "parallax", **({} if scout else {"reader": label}), prompt_version=version,
+                           **kept)
+        return key
+
+    def _new_packet(self, paper: str, label: str, rec: dict, pdf: Path, version: str,
+                    files: list[tuple[Path, str]]) -> tuple[str, dict]:
+        """A sealed packet folder holding the paper's entry and the given prompt files, and its key. An earlier
+        packet of the same reader, rows included, is moved to packets/<paper>/superseded/, never deleted."""
         folder = self.root / "packets" / paper / label
         kept = {}
         if folder.exists():
@@ -389,30 +476,18 @@ class Extraction:
             w.writeheader()
             w.writerow(rec)
         (folder / "misprints.jsonl").write_text("", encoding="utf-8")
-        # The reader gets the prompt as it was at packing, even if a rule is added before it finishes. The scout never
-        # gets the project's prompt: it reads for any value, not for the prompt's categories.
-        if scout:
-            own = self.prompt_dir / "SCOUT.md"
-            shutil.copy2(own if own.exists() else SCOUT_PROFILE / "PROMPT.md", folder / "PROMPT.md")
-            own_examples = self.prompt_dir / "scout_example_rows.jsonl"
-            shutil.copy2(own_examples if own_examples.exists() else SCOUT_PROFILE / "example_rows.jsonl",
-                         folder / "example_rows.jsonl")
-        else:
-            for name in ("PROMPT.md", "example_rows.jsonl"):
-                if (self.prompt_dir / name).exists():
-                    shutil.copy2(self.prompt_dir / name, folder / name)
+        for src, name in files:
+            shutil.copy2(src, folder / name)
         key = secrets.token_urlsafe(24)
         # views_recorded marks a reading whose page views are all in views.jsonl; a packet made before that has
         # views no file holds, so finish does not ask it for them.
         Packet(folder, {"paper": paper, "reader": label, "key_sha256": _sha(key.encode()),
                         "prompt_version": version, "pdf": str(pdf), "sha256": rec.get("sha256", ""),
                         "finished": None, "views_recorded": True}).save_meta()
-        self.ledger.record(event, paper, "parallax", **({} if scout else {"reader": label}), prompt_version=version,
-                           **kept)
-        return key
+        return key, kept
 
     def packet(self, paper: str, reader: str) -> Packet:
-        folder = self.root / "packets" / paper / (reader if reader == "S" else Reader(reader).value)
+        folder = self.root / "packets" / paper / (reader if reader in ("S", *SCOUTS) else Reader(reader).value)
         if not (folder / "meta.json").exists():
             raise ProjectError(f"{paper} reader {reader} is not packed")
         return Packet(folder, json.loads((folder / "meta.json").read_text(encoding="utf-8")))
@@ -421,7 +496,8 @@ class Extraction:
         """What each reader wrote into misprints.jsonl (places where the paper contradicts itself), reader by reader.
         They are not compared or itemized, so the reviewer reads them here."""
         out = {}
-        for r in ("A", "B"):
+        pp = self.ledger.papers.get(paper)
+        for r in SCOUTS if pp is not None and pp.discovery is not None else ("A", "B"):
             try:
                 out[r] = _jsonl(self.packet(paper, r).misprints)
             except (ProjectError, FileNotFoundError):
@@ -505,7 +581,8 @@ class Extraction:
             if e.get("paper") != paper:
                 continue
             if (e.get("kind") == Kind.RETURNED.value and e.get("reader") == reader) or \
-                    (reader == "S" and e.get("kind") == Kind.SCOUT_RETURNED.value):
+                    (reader == "S" and e.get("kind") == Kind.SCOUT_RETURNED.value) or \
+                    (e.get("kind") == Kind.SCOUT_FINISHED.value and e.get("scout") == reader):
                 note = e.get("note", "")
         return note
 
@@ -554,25 +631,13 @@ class Extraction:
         for cid, ex in cand_owners.items():
             ex.ledger.allowed(Kind.CANDIDATE_RULE_ADDED, cid.rsplit("-", 1)[0], by, candidate=cid, rule="pending")
         path = self.prompt_dir / "PROMPT.md"
-        lines = path.read_text(encoding="utf-8").split("\n")
-        starts = [(int(m.group(1)), i) for i, x in enumerate(lines) if (m := RULE_START.match(x))]
-        if not starts:
-            raise ProjectError("the prompt has no numbered rules to extend")
-        last, at = max(starts)
-        # Right after the last rule's own lines (its indented continuation), before any paragraph that follows it.
-        end = at + 1
-        while end < len(lines) and lines[end].strip() and lines[end][:1] in (" ", "\t"):
-            end += 1
-        number = last + 1
-        head = f"{number}. "
-        body = textwrap.fill(f"**{title.strip()}** {' '.join(text.split())}", width=120,
-                             initial_indent=head, subsequent_indent=" " * len(head), break_on_hyphens=False)
+        number, new = _with_rule(path.read_text(encoding="utf-8"), title, text)
         before = self.prompt_version()
         history = self.prompt_dir / "history"
         history.mkdir(exist_ok=True)
         if not (history / f"{before}.md").exists():
             shutil.copy2(path, history / f"{before}.md")
-        path.write_bytes("\n".join(lines[:end] + body.split("\n") + lines[end:]).encode("utf-8"))
+        path.write_bytes(new.encode("utf-8"))
         after = self.prompt_version()
         with (self.prompt_dir / "rules.jsonl").open("a", encoding="utf-8", newline="\n") as f:
             f.write(json.dumps({"rule": number, "title": title.strip(), "text": " ".join(text.split()), "items": items,
@@ -713,7 +778,7 @@ class Extraction:
         self.ledger.allowed(Kind.COMPARED, paper, "parallax", counts={"pending": 1})
         counts, items = cmp.compare_paper(paper, a.output, b.output, self.root / "readings")
         self.ledger.record(Kind.COMPARED, paper, "parallax", counts=counts, items=items)
-        return {"counts": counts, "disagreements": len(items), "by_priority": self._by_priority(paper)}
+        return {"counts": counts, "disagreements": len(items)}
 
     def _compare_added(self, paper: str, a: Packet, b: Packet) -> dict:
         """Compare again after rows were added. Rows pair within a place (page and printed number), so only the
@@ -746,7 +811,7 @@ class Extraction:
         self.ledger.record(Kind.COMPARED, paper, "parallax", counts=counts, items=new, added=True,
                            places=sorted(f"p.{pg} {v}" for pg, v in touched))
         return {"counts": counts, "disagreements": len(new), "added": True, "places_with_added_rows": len(touched),
-                "earlier_items_elsewhere": kept, "by_priority": self._by_priority(paper)}
+                "earlier_items_elsewhere": kept}
 
     # ------------------------------------------------------------ the scout and the user's decisions
     def scout_rows(self, paper: str) -> list[dict]:
@@ -805,7 +870,8 @@ class Extraction:
             key = " ".join(str(r["property"]).lower().split())
             by_prop.setdefault(key, []).append({
                 "id": c.id, "material": r["material"], "value": sc.shown_value(r),
-                "page": c.page, "quote": r["quote"], "source": r.get("source", ""),
+                "page": c.page, "quote": r.get("quote") or f"(no usable quote: {r.get('quote_unusable', '')})",
+                "source": r.get("source", ""),
                 "conditions": r.get("conditions", ""), "note": r.get("note", ""),
                 "covered_by": c.covered_by, "match_kind": c.match_kind,
                 "decision": c.decision.value if c.decision else None,
@@ -834,38 +900,251 @@ class Extraction:
                 "stages": {x: self.ledger.paper(x).stage.value for x in papers},
                 "next": {x: self.ledger.paper(x).next_action() for x in papers}}
 
-    def item_priorities(self, paper: str) -> dict[str, int]:
-        """The priority of each disagreement of a paper: the highest one among the rows of either reader at its
-        place (1 an assessment value, 2 a cross-check property, 3 the rest). A place with no row found counts as 1,
-        so it is looked at first."""
-        best: dict[tuple[str, str, str], int] = {}
-        for r in ("A", "B"):
-            out = self.packet(paper, r).output
-            for row in _jsonl(out) if out.exists() else []:
-                vr = cmp.value_rows_from([row], paper)[0]
-                k = (r, vr["pdf_page"], cmp.first_number(vr["value_printed"]))
-                best[k] = min(best.get(k, 3), checker.priority(row))
-        res = {}
-        for it in self.ledger.paper(paper).items.values():
-            found = [best[k] for k in (("A", it.page, it.value), ("B", it.page, it.value_b or it.value)) if k in best]
-            res[it.id] = min(found, default=1)
-        return res
+    # ------------------------------------------------------------ the discovery pass
+    def scouts_prompt(self) -> Path:
+        """The two scouts' prompt of this project, made from the built-in one the first time it is needed, so the
+        refining loop has a file of its own to add rules to."""
+        path = self.prompt_dir / SCOUTS_PROMPT
+        if not path.exists():
+            shutil.copy2(DISCOVERY_SCOUT_PROFILE / "PROMPT.md", path)
+        if not (self.prompt_dir / SCOUTS_EXAMPLES).exists():
+            shutil.copy2(DISCOVERY_SCOUT_PROFILE / "example_rows.jsonl", self.prompt_dir / SCOUTS_EXAMPLES)
+        return path
 
-    def priority_gate(self, items: list[str]) -> None:
-        """Assessment values first (Michael, 2026-12-07): a disagreement of priority 2 or 3 is not settled while one
-        of priority 1 in the same paper is open. A second look at a settled item is always allowed."""
-        for paper in sorted({i.rsplit("-", 1)[0] for i in items}):
-            pp, pri = self.ledger.paper(paper), self.item_priorities(paper)
-            later = [i for i in items if i in pp.items and not pp.items[i].settled and pri[i] > 1]
-            first = sorted(i for i, it in pp.items.items() if pri[i] == 1 and not it.settled and i not in items)
-            if later and first:
-                raise ProjectError(f"{paper}: settle the priority 1 disagreements first ({len(first)} open: "
-                                   f"{', '.join(first[:8])}{' ...' if len(first) > 8 else ''}); {later[0]} is "
-                                   f"priority {pri[later[0]]}")
+    def scouts_version(self) -> str:
+        self.scouts_prompt()
+        h = hashlib.sha256()
+        for name in (SCOUTS_PROMPT, SCOUTS_EXAMPLES):
+            h.update((self.prompt_dir / name).read_bytes())
+        return h.hexdigest()[:12]
 
-    def _by_priority(self, paper: str) -> dict[str, int]:
-        pri, pp = self.item_priorities(paper), self.ledger.paper(paper)
-        return {str(n): sum(1 for i, v in pri.items() if v == n and not pp.items[i].settled) for n in (1, 2, 3)}
+    def _record(self, paper: str) -> dict:
+        rec = self.papers().get(paper)
+        if rec is None:
+            raise ProjectError(f"{paper} is not entered; add the paper first")
+        return rec
+
+    def import_first_pass(self, paper: str, path: Path, by: str) -> dict:
+        """Read the first pass of a paper from an ORCHID literature record file, as it is. The file
+        is not changed and its rows are kept in first_pass/<paper>.jsonl. Refused when the file reads another paper
+        or names a page the PDF does not have."""
+        rec = self._record(paper)
+        path = Path(path).resolve()
+        try:
+            kind, rows = fp.import_rows(path, rec.get("doi", ""), rec.get("sha256", ""))
+        except fp.FirstPassError as e:
+            raise ProjectError(str(e)) from None
+        pages = int(rec.get("pages") or 0)
+        if pages and (beyond := [r for r in rows if r["page"] > pages]):
+            raise ProjectError(f"{len(beyond)} first-pass rows name a page past the PDF's {pages} (first: "
+                               f"{beyond[0]['ref']} on p.{beyond[0]['page']}); this file does not read this PDF")
+        data = {"source": kind, "file": str(path), "rows": len(rows), "file_sha256": fingerprint(path)}
+        self.ledger.allowed(Kind.FIRST_PASS_IMPORTED, paper, by, **data)
+        out = self.root / "first_pass" / f"{paper}.jsonl"
+        out.parent.mkdir(exist_ok=True)
+        out.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows), encoding="utf-8",
+                       newline="\n")
+        self.ledger.record(Kind.FIRST_PASS_IMPORTED, paper, by, **data)
+        return {"paper": paper, "source": kind, "rows": len(rows),
+                "pages": sorted({r["page"] for r in rows}), "kept_in": str(out)}
+
+    def first_pass_rows(self, paper: str) -> list[dict]:
+        return _jsonl(self.root / "first_pass" / f"{paper}.jsonl")
+
+    def pack_scouts(self, paper: str) -> dict[str, str]:
+        """The sealed packets of scouts S1 and S2 and one key for each. Each gets the scouts' prompt and the paper,
+        never the other scout's rows or the first pass. Refused while a check settled as rule_unclear waits for its
+        scout rule, so every paper is read with the rules the last one taught."""
+        rec = self._record(paper)
+        waiting = [f"{p.id} ({sum(not c.learned for c in p.discovery.checks.values())} checks)"
+                   for ex in self.siblings() for p in ex.ledger.papers.values()
+                   if p.discovery is not None and p.stage is Stage.LEARNING]
+        if waiting:
+            raise ProjectError("write the scout rules from the last paper before packing a new one: "
+                               + ", ".join(waiting))
+        pdf, version = self.pdf_path(rec), self.scouts_version()
+        for s in SCOUTS:
+            self.ledger.allowed(Kind.SCOUTS_PACKED, paper, "parallax", scout=s, prompt_version=version)
+        keys = {}
+        for s in SCOUTS:
+            key, kept = self._new_packet(paper, s, rec, pdf, version,
+                                         [(self.prompt_dir / SCOUTS_PROMPT, "PROMPT.md"),
+                                          (self.prompt_dir / SCOUTS_EXAMPLES, "example_rows.jsonl")])
+            self.ledger.record(Kind.SCOUTS_PACKED, paper, "parallax", scout=s, prompt_version=version, **kept)
+            keys[s] = key
+        return keys
+
+    def _match_file(self, paper: str) -> Path:
+        return self.root / "discovery" / f"{paper}_match.json"
+
+    def match(self, paper: str) -> dict:
+        """Pair the two scouts, hold every pair and lone row against the first pass, and record the checks a person
+        settles and the finds the user decides (discovery.match). A partial scout is refused, as compare refuses a
+        partial reader, since it would make the other scout's rows look unmatched."""
+        pp = self.ledger.paper(paper)
+        if pp.discovery is None:
+            raise ProjectError(f"{paper} is not read in the discovery pass")
+        partial = [s for s in SCOUTS if pp.discovery.returned.get(s) == "partial"]
+        if partial:
+            raise ProjectError(f"scout {', '.join(partial)} of {paper} finished partial; reopen_reading it and let it "
+                               "read to the end before the match")
+        self.ledger.allowed(Kind.MATCHED, paper, "parallax", counts={"pending": 1})
+        s1, s2 = (_jsonl(self.packet(paper, s).output) for s in SCOUTS)
+        res = dv.match(s1, s2, self.first_pass_rows(paper), paper)
+        mf = self._match_file(paper)
+        mf.parent.mkdir(exist_ok=True)
+        mf.write_text(json.dumps({"lines": res["lines"], "checks": res["checks"]}, ensure_ascii=False, indent=1),
+                      encoding="utf-8")
+        self.ledger.record(Kind.MATCHED, paper, "parallax", counts=res["counts"],
+                           checks=[{k: c[k] for k in ("id", "kind", "page", "value", "other", "note")}
+                                   for c in res["checks"]], finds=res["finds"])
+        self.write_discovery(paper)
+        return {"paper": paper, **res["counts"], "by_kind": dict(Counter(c["kind"] for c in res["checks"]))}
+
+    def _rows_behind(self, paper: str, members: dict) -> dict:
+        first = {r["ref"]: r for r in self.first_pass_rows(paper)}
+        scouts = {s: {r.get("row"): r for r in _jsonl(self.packet(paper, s).output)} for s in SCOUTS}
+        return {"scouts": {s: scouts[s].get(n) for s, n in (members.get("scouts") or {}).items()},
+                "first_pass": [first[x] for x in members.get("first_pass") or [] if x in first]}
+
+    def check_rows(self, check_id: str) -> dict:
+        """One check with the scout rows and first-pass rows behind it."""
+        paper = check_id.rsplit("-", 1)[0]
+        d = self.ledger.paper(paper).discovery
+        if d is None or check_id not in d.checks:
+            raise ProjectError(f"{paper} has no check {check_id}")
+        c = d.checks[check_id]
+        members = next(x["members"] for x in json.loads(self._match_file(paper).read_text(encoding="utf-8"))["checks"]
+                       if x["id"] == check_id)
+        return {"check": c.id, "kind": c.kind, "page": c.page, "value": c.value, "other": c.other, "note": c.note,
+                "findings_allowed": list(dv.FINDINGS[dv.CheckKind(c.kind)]), "finding": c.finding,
+                "cause": c.cause.value if c.cause else None, **self._rows_behind(paper, members)}
+
+    def settle_checks(self, ids: list[str], finding: str, cause: str, basis: str, by: str, note: str = "") -> dict:
+        """Settle checks on the page image, all or none. A second look at a settled check keeps the earlier finding
+        in previous."""
+        Cause(cause)
+        if not ids or len(set(ids)) != len(ids):
+            raise ProjectError("give each check once")
+        data = dict(finding=finding, cause=cause, basis=basis, note=note)
+        for cid in ids:
+            self.ledger.allowed(Kind.CHECK_SETTLED, cid.rsplit("-", 1)[0], by, check=cid, **data)
+        for cid in ids:
+            self.ledger.record(Kind.CHECK_SETTLED, cid.rsplit("-", 1)[0], by, check=cid, **data)
+        return self._after(ids)
+
+    def reopen_check(self, check_id: str, reason: str, by: str) -> dict:
+        self.ledger.record(Kind.CHECK_REOPENED, check_id.rsplit("-", 1)[0], by, check=check_id, reason=reason)
+        return self._after([check_id])
+
+    def _after(self, ids: list[str]) -> dict:
+        papers = sorted({i.rsplit("-", 1)[0] for i in ids})
+        for pid in papers:
+            self.write_discovery(pid)
+        return {"changed": len(ids), "stages": {x: self.ledger.paper(x).stage.value for x in papers},
+                "next": {x: self.ledger.paper(x).next_action() for x in papers}}
+
+    def add_scout_rule(self, title: str, text: str, checks: list[str], by: str, basis: str = "") -> dict:
+        """A new numbered rule in the scouts' prompt for checks settled as rule_unclear (the scouts' instructions did
+        not say). The prompt before the change is kept in prompt/history/scouts-<version>.md, the rule in
+        prompt/scout_rules.jsonl, and each check gets its scout_rule_added event."""
+        title, text = clean_rule_words(title, text)
+        if not title or not text:
+            raise ProjectError("a rule needs a title and its text")
+        if not checks and not basis.strip():
+            raise ProjectError("a scout rule names the checks it settles, or its basis (papers and rows) if none")
+        if len(set(checks)) != len(checks):
+            raise ProjectError("a check is named twice")
+        owners = {cid: self._owner(cid) for cid in checks}
+        for cid, ex in owners.items():
+            ex.ledger.allowed(Kind.SCOUT_RULE_ADDED, cid.rsplit("-", 1)[0], by, check=cid, rule="pending")
+        path = self.scouts_prompt()
+        number, new = _with_rule(path.read_text(encoding="utf-8"), title, text)
+        before = self.scouts_version()
+        history = self.prompt_dir / "history"
+        history.mkdir(exist_ok=True)
+        if not (history / f"scouts-{before}.md").exists():
+            shutil.copy2(path, history / f"scouts-{before}.md")
+        path.write_bytes(new.encode("utf-8"))
+        after = self.scouts_version()
+        with (self.prompt_dir / "scout_rules.jsonl").open("a", encoding="utf-8", newline="\n") as f:
+            f.write(json.dumps({"rule": number, "title": title.strip(), "text": " ".join(text.split()),
+                                "checks": checks, **({"basis": " ".join(basis.split())} if basis.strip() else {}),
+                                "by": by, "version_before": before, "version_after": after}, ensure_ascii=False)
+                    + "\n")
+        for cid, ex in owners.items():
+            ex.ledger.record(Kind.SCOUT_RULE_ADDED, cid.rsplit("-", 1)[0], by, check=cid, rule=str(number),
+                             prompt_version=after)
+            ex.write_discovery(cid.rsplit("-", 1)[0])
+        return {"rule": number, "version_before": before, "version_after": after}
+
+    def decline_scout_rule(self, check_id: str, reason: str, by: str) -> dict:
+        ex = self._owner(check_id)
+        ex.ledger.record(Kind.SCOUT_RULE_DECLINED, check_id.rsplit("-", 1)[0], by, check=check_id, reason=reason)
+        return ex._after([check_id])
+
+    def find_groups(self, paper: str, include_decided: bool = False) -> list[dict]:
+        """The finds the user decides, grouped by property, each with its value, material, page, quote and which
+        scouts listed it. A find a check still holds, or one a check closed, is not shown."""
+        d = self.ledger.paper(paper).discovery
+        if d is None or d.matched is None:
+            raise ProjectError(f"{paper} is not matched yet")
+        lines = {x.get("find"): x for x in json.loads(self._match_file(paper).read_text(encoding="utf-8"))["lines"]
+                 if x.get("find")}
+        by_prop: dict[str, list[dict]] = {}
+        for f in d.finds.values():
+            if not d.shown(f) or (f.decision is not None and not include_decided):
+                continue
+            rows = self._rows_behind(paper, lines[f.id])["scouts"]
+            r = next(x for x in rows.values() if x)
+            by_prop.setdefault(" ".join(f.prop.lower().split()), []).append({
+                "id": f.id, "material": f.material, "value": f.value, "page": f.page, "scouts": f.scouts,
+                "quote": r.get("quote") or f"(no usable quote: {r.get('quote_unusable', '')})",
+                "conditions": r.get("conditions", ""), "source": r.get("source", ""), "note": r.get("note", ""),
+                **({"after_check": f.held_by} if f.held_by else {}),
+                "decision": f.decision.value if f.decision else None})
+        return [{"property": k, "count": len(v), "finds": v}
+                for k, v in sorted(by_prop.items(), key=lambda kv: (-len(kv[1]), kv[0]))]
+
+    def decide_finds(self, ids: list[str], decision: str, user_words: str, by: str, reason: str = "") -> dict:
+        """The user's decision on finds: keep, second_pass or not_relevant (with a reason). user_words is what the
+        user said, kept as the record that the decision is theirs."""
+        FindDecision(decision)
+        if not ids or len(set(ids)) != len(ids):
+            raise ProjectError("give each find once")
+        if not user_words.strip():
+            raise ProjectError("a decision on a find carries the user's own words")
+        data = dict(decision=decision, reason=reason, user_words=user_words)
+        for fid in ids:
+            self.ledger.allowed(Kind.FIND_DECIDED, fid.rsplit("-", 1)[0], by, find=fid, **data)
+        for fid in ids:
+            self.ledger.record(Kind.FIND_DECIDED, fid.rsplit("-", 1)[0], by, find=fid, **data)
+        return self._after(ids)
+
+    def write_discovery(self, paper: str) -> Path:
+        """discovery/<paper>.jsonl: every line of the match with its scout and first-pass rows, the check's finding
+        and the user's decision, rewritten after each change, so the outcome is readable without the ledger."""
+        d = self.ledger.paper(paper).discovery
+        match = json.loads(self._match_file(paper).read_text(encoding="utf-8"))
+        members = {c["id"]: c["members"] for c in match["checks"]}
+        out = []
+        for x in match["lines"]:
+            line = {"paper": paper, "line": x["line"], **self._rows_behind(paper, x)}
+            if cid := x.get("check"):
+                c = d.checks[cid]
+                line["check"] = {"id": cid, "kind": c.kind, "finding": c.finding,
+                                 "cause": c.cause.value if c.cause else None, "rule": c.rule,
+                                 **({"previous": c.previous} if c.previous else {})}
+                line["check_members"] = members.get(cid, {})
+            if fid := x.get("find"):
+                f = d.finds[fid]
+                shown = d.shown(f)
+                line["find"] = {"id": fid, "shown": shown, "decision": f.decision.value if f.decision else None,
+                                "reason": f.reason, "user_words": f.user_words}
+            out.append(json.dumps(line, ensure_ascii=False))
+        path = self.root / "discovery" / f"{paper}.jsonl"
+        path.write_text("".join(x + "\n" for x in out), encoding="utf-8", newline="\n")
+        return path
 
     def item_rows(self, item_id: str) -> dict:
         """The rows of both readers behind one disagreement: same page, same first printed number."""
@@ -1014,6 +1293,35 @@ def figure_gaps(pk: Packet) -> list[str]:
     return out
 
 
+def entries_gaps(pk: Packet, note: str) -> list[str]:
+    """Why a reading of the ORCHID-entries protocol cannot be done yet. Most of a paper is outside that protocol, so
+    the reader shows it looked: every page viewed as an image, and every table and figure without a row named in
+    the finishing note with what it holds. The two readers' lists are compared like their rows."""
+    out = []
+    if pk.meta.get("views_recorded"):
+        with pymupdf.open(pk.pdf) as doc:
+            pages = len(doc)
+        unviewed = sorted(set(range(1, pages + 1)) - viewed_pages(pk))
+        if unviewed:
+            out.append("pages never viewed with reader_page_image: " + ", ".join(f"p.{p}" for p in unviewed))
+    checker.CACHE.clear()
+    paper = checker.load(pk.pdf)
+    rows = _jsonl(pk.output) if pk.output.exists() else []
+    # Figures by their captions, so a sentence that mentions another paper's Fig. 2 asks for nothing; a table has
+    # no such test, and a mentioned table is named in the note like a printed one.
+    from .figures import figure_pages
+    places = checker.row_places(rows)
+    silent = [f"Table {n}" for word, pat, n in checker.places_without_rows(rows, paper)
+              if word == "table" and not checker.points_at(pat, n, note)]
+    silent += [f"Fig. {n}" for n in sorted(figure_pages(pk.pdf)[0], key=lambda s: (len(s), s))
+               if not checker.points_at(checker.FIGURE_WORD, n, places)
+               and not checker.points_at(checker.FIGURE_WORD, n, note)]
+    if silent:
+        out.append("the note does not name these places you wrote no row for (say what each holds, as 'Table 2: "
+                   "sample masses'): " + ", ".join(silent))
+    return out
+
+
 def write_lines(pk: Packet, path: Path, records: list[dict], mode: str) -> int:
     if pk.meta.get("finished"):
         raise ProjectError("this reading is finished; it can no longer be changed")
@@ -1078,17 +1386,24 @@ def check(pk: Packet) -> dict:
     import contextlib
     import io
 
-    if pk.meta["reader"] == "S":
-        if not pk.output.exists():
-            return {"errors": 0, "warnings": [], "error_lines": [], "summary": "no candidates written",
-                    "rows_file_exists": False}
-        return sc.check_file(pk.output, pk.paper_list, pk.pdf)
+    if pk.meta["reader"] in ("S", *SCOUTS):
+        res = sc.check_file(pk.output, pk.paper_list, pk.pdf) if pk.output.exists() else {
+            "errors": 0, "warnings": [], "error_lines": [], "summary": "no candidates written",
+            "rows_file_exists": False}
+        # A discovery scout's misprints are checked whether or not it has written rows yet.
+        if pk.meta["reader"] in SCOUTS:
+            rec = pk.paper_list
+            bad = checker.misprint_problems({rec["ledger_id"]: rec}, pk.misprints, papers=pk.pdf.parent)
+            res["errors"] += len(bad)
+            res["error_lines"] = (res["error_lines"] + bad)[:200]
+        return res
     buf = io.StringIO()
     files = [str(pk.output)] if pk.output.exists() else []
     pdf = pk.pdf
     with contextlib.redirect_stdout(buf):
         checker.CACHE.clear()
-        checker.main(["--misprints", str(pk.misprints), *files], pk.folder, pdf.parent)
+        scope = ["--scope", pk.scope] if pk.scope else []
+        checker.main(["--misprints", str(pk.misprints), *scope, *files], pk.folder, pdf.parent)
     lines = buf.getvalue().splitlines()
     errors = [x for x in lines if x.startswith("ERROR")]
     return {"errors": len(errors), "warnings": [x for x in lines if x.startswith("WARN")], "error_lines": errors[:200],
@@ -1105,13 +1420,25 @@ def finish(project: Extraction, pk: Packet, status: str, note: str = "") -> dict
         raise ProjectError(f"{result['errors']} rows with errors; fix them or finish as partial with a note")
     # Readers called readings done with whole figure pages never viewed, or a figure without a row (four papers,
     # each a wasted comparison); a figure with nothing to read still gets its `figure only` row.
-    if status == "done" and (gaps := figure_gaps(pk)):
+    if status == "done" and pk.scope == checker.ORCHID_ENTRIES:
+        if gaps := entries_gaps(pk, note):
+            raise ProjectError("not done: " + "; ".join(gaps))
+    elif status == "done" and (gaps := figure_gaps(pk)):
         raise ProjectError("not done: " + "; ".join(gaps) + ". View each such page with reader_page_image and write "
                            "the rows of every figure on it; a figure with nothing to read (a schematic, a micrograph) "
                            "gets one `figure only` row with the figure in its location")
     if status == "partial" and not note.strip():
         raise ProjectError("a partial reading needs a note saying what is left (pages not viewed, last page done)")
     paper, reader = pk.meta["paper"], pk.meta["reader"]
+    if reader in SCOUTS:
+        try:
+            project.ledger.record(Kind.SCOUT_FINISHED, paper, f"scout {reader}", scout=reader, status=status,
+                                  errors=result["errors"], note=note)
+        except LedgerError as e:
+            raise ProjectError(str(e)) from None
+        pk.meta.update(finished=status, note=note)
+        pk.save_meta()
+        return {"paper": paper, "reader": reader, "status": status, "errors": result["errors"], "warnings": 0}
     if reader == "S":
         try:
             project.ledger.record(Kind.SCOUT_RETURNED, paper, "scout", status=status, errors=result["errors"],

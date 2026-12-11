@@ -460,6 +460,10 @@ def convert_row(row: dict, contributor: dict, decimal_point: bool = True,
                   "measured in is named in phases and the composition goes in state.composition")
     els = system_of(row)
     overall, pcs, balance = composition(state, phases, code, els)
+    if code == "PHASE_COMPOSITION":
+        # A tie line is one datum. Each cell of its table row carries the whole line, so every phase of the line is a
+        # phase of the state, and the cells after the first fall out as the same datum.
+        phases += [pc["phase"] for pc in pcs if pc["phase"] not in phases]
     if overall:
         els = sorted(e for e, x in overall.items() if x > 0)   # the record's own system is the state's
     if balance:
@@ -609,7 +613,25 @@ def export_rows(rows: list[dict], contributor: dict, registry: PhaseRegistry | N
         kept[key] = (len(rep.records), where)
         rep.records.append(rec)
         rep.warnings += [{**where, "text": w} for w in warns]
+    _drop_bare_repeats(rep, {i: w for i, w in kept.values()})
     return rep
+
+
+def _drop_bare_repeats(rep: Report, where_of: dict[int, dict]) -> None:
+    """A sentence that repeats a table's value without its composition ("the peritectic at 1040 °C") is the same datum
+    as the table row, and ORCHID's validator, which leaves compositions out of its key, refuses the pair. The record
+    with a composition is kept."""
+    def bare(r):
+        return not r["state"].get("overall_composition") and not r["state"].get("phase_compositions")
+    full = {datum_key(r)[:6]: i for i, r in enumerate(rep.records) if not bare(r)}
+    drop = {i: full[k] for i, r in enumerate(rep.records) if bare(r) and (k := datum_key(r)[:6]) in full}
+    for i, j in drop.items():
+        w, first = where_of[i], where_of[j]
+        rep.warnings = [x for x in rep.warnings if x["row"] != w["row"] or x["ledger_id"] != w["ledger_id"]]
+        rep.skipped.append({**w, "reasons": [{"code": "same_datum", "text": (
+            f"the same value and state as row {first['row']} of the paper, which gives its composition and is "
+            "exported; ORCHID takes one record per datum")}]})
+    rep.records = [r for i, r in enumerate(rep.records) if i not in drop]
 
 
 def datum_key(rec: dict) -> tuple:

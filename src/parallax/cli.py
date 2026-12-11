@@ -81,10 +81,10 @@ def setup(a) -> int:
         print(f"{folder} is already a project; add an extractor folder with new-extractor")
         return 2
     prompt = a.prompt
-    if prompt is None and not a.name:
+    if prompt is None and not a.name and not a.profile:
         given = ask("Prompt file to start from (blank: the bundled oxide thermochemistry prompt)")
         prompt = Path(given) if given else None
-    folder = create_project(config.location(), name, prompt, a.examples)
+    folder = create_project(config.location(), name, prompt, a.examples, profile=a.profile)
     ext = a.extractor or (ask("Name of its first extractor folder", "main") if not a.name else "main")
     ex = create_extractor(folder, ext, a.source)
     print(f"project {folder}\n  prompt {folder / 'prompt' / 'PROMPT.md'} (version {ex.prompt_version()})\n"
@@ -135,6 +135,7 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--extractor", help="the first extractor folder's name (default main)")
     s.add_argument("--prompt", type=Path)
     s.add_argument("--examples", type=Path)
+    s.add_argument("--profile", help="a bundled prompt by name: oxide_thermochemistry (full) or orchid_entries (short)")
     s.add_argument("--from", dest="source", type=Path, help="an existing extraction folder whose PDFs to enter")
 
     sub.add_parser("projects")
