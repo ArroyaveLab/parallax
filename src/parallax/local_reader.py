@@ -1,0 +1,756 @@
+"""A reader that is an open model behind an OpenAI-compatible endpoint (vLLM, llama.cpp server), not an agent.
+
+The model cannot be trusted to drive tools over a whole paper, so this program does the bookkeeping a reader agent
+does itself (which page is next, row numbers, writing, checking, asking for fixes) and leaves the model one job,
+reading one page image and writing its rows.
+
+It works on a job folder, which is a packet that carries its own PDF, so it can be copied to a cluster and back.
+
+    python -m parallax.local_reader job  --project FOLDER --paper O001 --reader A --to JOBS/O001_A \
+        [--profile orchid_entries] [--rules RULES.md]
+    python -m parallax.local_reader read JOBS/O001_A --url http://localhost:8000/v1 --model NAME
+
+A job touches no ledger. Its rows are a reading to score against settled rows, or to bring into a packet later.
+The model names each figure; with --read-figures easy (the default) it gives the axis ticks and markers of the easy
+ones and parallax's digitiser turns them into values, and the hard ones are listed in figures_to_read.jsonl for a
+reader agent. Each page ends with a note on what was left out and why (page_notes.jsonl). Running on Grace and
+training an adapter: local/README.md.
+"""
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import os
+import re
+import shutil
+import sys
+import time
+import urllib.error
+import urllib.request
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import pymupdf
+
+from . import figures as fg
+from . import project as pj
+
+END = "END OF PAGE"
+ERROR_LINE = re.compile(r"^ERROR .*?:(\d+) (.*)$")
+LOCAL_NOTE = """\
+# How you work in this run
+
+You are shown one page of the paper at a time, as an image, together with the text layer of that page. Where the
+prompt below names files, tools or commands, ignore them. A program writes and checks your rows for you.
+- Values are read from the page image. The text layer loses minus signs, plus-minus, subscripts and degree signs.
+- A value is written exactly as printed, also when you think it is a misprint. Never correct it. Write a misprint
+  record for it as well, saying what you think is wrong.
+- Quotes are copied from the text layer of the page, exactly.
+- You answer with rows only: one JSON object per line, as the prompt defines a row, no other text, no code fence.
+  After the last row of the page write the page note (below), then a line that says END OF PAGE.
+- A misprint record (ledger_id, location, quote, what) is also one JSON object on its own line.
+- The program numbers the rows. Leave `row` at 0.
+
+There is no volume limit. A value is a value: every printed number gets its row, also in a table of hundreds of
+lines. If your answer is cut off you are asked to go on from where it stopped.
+
+## The page note
+Every page ends with one page note, also a page with rows and a page with none, one JSON object on its own line:
+{"page_note": 3, "rows_written": <how many rows you wrote for this page>, "left_out": [{"part": "Table 2", "kind":
+"samples", "holds": "sample masses and purities"}, {"part": "text, Sec. 2", "kind": "method", "holds": "drop solution
+calorimetry at 973 K"}]}
+- `left_out` names every part of the page you wrote no row from: each table, each figure, and the text by section.
+  A page with no rows names all of its parts, so the note says why nothing was written.
+- `kind` is one of: introduction (background, other works' results with no value this protocol keeps), method
+  (apparatus, procedure, calibration), samples (preparation, purity, composition of the samples), out_of_scope_values
+  (values of a property this protocol does not keep; `holds` names the property), model_or_fit (equations, fitted
+  coefficients, calculated curves), structure_or_image (diffraction patterns, structure drawings, micrographs,
+  photographs), discussion (argument with no new value), references, acknowledgements, other_article (a publisher
+  page or the end of another article).
+- `holds` is a few words in your own plain English. A part that holds values this protocol keeps is not left out:
+  write its rows.
+
+## Tables
+Go through a data table column by column. Every column that holds a value this protocol keeps gets one row for every
+line of the table. When a line prints several such values (a pressure and the heat of reaction computed from it, a
+heat capacity and an entropy, a drop solution enthalpy and the formation enthalpy from it), each is a row of its own on
+every line. An average, a mean or a "selected" value the table prints is one more row and never replaces the lines.
+Columns this protocol does not keep (raw rates, counts, sample masses, free-energy functions) get no rows.
+
+## Quotes and sources
+- `quote` is a short piece copied character for character from the text layer given with the page. Never retype it
+  from the image. When the text layer holds no usable copy (a garbled or missing table cell), leave `quote` empty and
+  say why in `quote_unusable`.
+- A value the paper takes from another work has `value_type` cited, and `source` names it as the paper does: the
+  reference number as printed ("ref. 12", "[12]") or the authors and year.
+
+## Figures: name them, the program reads them
+Rule 25 and the reader tools do not exist in this run. For every figure on the page that shows values of a property
+this protocol keeps, write one figure record instead of rows, one JSON object on its own line:
+{"figure_to_read": "Fig. 2", "page": 4, "shows": "<property> against <axis>, <which samples or series>",
+ "data": "measured" or "calculated_only", "markers": <about how many data markers>, "difficulty": "easy" or "hard",
+ "why": "<a few words>", "box": [x0, y0, x1, y1]}
+- `box` encloses the whole figure with its axes, tick labels and legend, in 0 to 1000 of the page image width (x) and
+  height (y) from the top left. The program then shows you the figure alone and asks for its axes and markers.
+- `data` is "measured" when the figure has data markers or curves the paper measured, "calculated_only" when every
+  line or marker is a calculation, fit or assessment. Both get a record.
+- `difficulty` is "easy" for a figure with clear axes and tick labels and few, separate markers (about 30 or fewer, not
+  overlapping); "hard" for crowded or overlapping markers, many series, a phase diagram, a log scale without clear
+  ticks, or a poor scan.
+- No record for a micrograph, photograph, apparatus sketch, crystal-structure drawing, diffraction pattern or
+  spectrum, or a figure of a property this protocol does not keep.
+"""
+
+
+class Refused(Exception):
+    """The server refused a request for a reason other than its length."""
+
+
+@dataclass
+class Model:
+    url: str
+    name: str
+    max_tokens: int = 8000
+    temperature: float = 0.0
+    timeout: int = 1800
+    usage: dict = field(default_factory=lambda: {"calls": 0, "prompt_tokens": 0, "completion_tokens": 0})
+
+    def ask(self, messages: list[dict], max_tokens: int | None = None) -> tuple[str, bool]:
+        """The reply and whether it was cut off at max_tokens. When the conversation leaves less room than max_tokens,
+        the answer gets the room there is; with almost none left the reply is empty and counts as cut off."""
+        limit = max_tokens or self.max_tokens
+        body = json.dumps({"model": self.name, "messages": messages, "max_tokens": limit,
+                           "temperature": self.temperature}).encode()
+        headers = {"Content-Type": "application/json"}
+        if key := os.environ.get("PARALLAX_MODEL_KEY"):
+            headers["Authorization"] = f"Bearer {key}"
+        req = urllib.request.Request(self.url.rstrip("/") + "/chat/completions", body, headers)
+        for attempt in range(3):
+            try:
+                with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                    out = json.load(resp)
+                break
+            except urllib.error.HTTPError as e:
+                if e.code != 400:
+                    raise
+                said = e.read().decode("utf-8", "replace")
+                room = _room_left(said)
+                if room is None:
+                    # Refused for another reason; asking again changes nothing. The server's words go with it, since
+                    # its own log shows only "400 Bad Request".
+                    raise Refused(said[:1000]) from e
+                self.usage["context_full"] = self.usage.get("context_full", 0) + 1
+                if room < 1024 or max_tokens:
+                    return "", True
+                return self.ask(messages, room)
+            except (urllib.error.URLError, TimeoutError):
+                if attempt == 2:
+                    raise
+                time.sleep(10 * (attempt + 1))
+        self.usage["calls"] += 1
+        for k in ("prompt_tokens", "completion_tokens"):
+            self.usage[k] += (out.get("usage") or {}).get(k) or 0
+        choice = out["choices"][0]
+        return choice["message"]["content"] or "", choice.get("finish_reason") == "length"
+
+
+def make_job(ex: pj.Extraction, paper: str, reader: str, dest: Path, profile: str | None = None,
+             rules: Path | None = None) -> Path:
+    """A job folder for one reading of one paper, with the prompt as it is now and a copy of the PDF. profile names a
+    prompt shipped with parallax (orchid_entries) to read with instead of the project's own; rules is a file of
+    project rules, copied word for word to LOCAL_RULES.md."""
+    rec = ex.papers().get(paper)
+    if rec is None:
+        raise pj.ProjectError(f"{paper} is not entered in {ex.root}")
+    if reader not in ("A", "B", "S"):
+        raise pj.ProjectError("reader is A, B or S (the scout)")
+    dest = Path(dest)
+    if dest.exists() and any(dest.iterdir()):
+        raise pj.ProjectError(f"{dest} is not empty")
+    (dest / "output").mkdir(parents=True)
+    (dest / "papers").mkdir()
+    shutil.copy2(ex.pdf_path(rec), dest / "papers" / rec["file"])
+    with (dest / "paper_list.csv").open("w", encoding="utf-8-sig", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=pj.PAPER_COLUMNS, extrasaction="ignore")
+        w.writeheader()
+        w.writerow({**rec, "path": ""})
+    (dest / "misprints.jsonl").write_text("", encoding="utf-8")
+    if reader == "S":
+        own, own_rows = ex.prompt_dir / "SCOUT.md", ex.prompt_dir / "scout_example_rows.jsonl"
+        shutil.copy2(own if own.exists() else pj.SCOUT_PROFILE / "PROMPT.md", dest / "PROMPT.md")
+        shutil.copy2(own_rows if own_rows.exists() else pj.SCOUT_PROFILE / "example_rows.jsonl",
+                     dest / "example_rows.jsonl")
+    else:
+        src = pj.PROFILES / profile if profile else ex.prompt_dir
+        if profile and not (src / "PROMPT.md").exists():
+            raise pj.ProjectError(f"parallax has no profile {profile}")
+        for name in ("PROMPT.md", "example_rows.jsonl"):
+            if (src / name).exists():
+                shutil.copy2(src / name, dest / name)
+    if rules:
+        shutil.copy2(rules, dest / "LOCAL_RULES.md")
+    # No "pdf" entry, so the packet reads the copy in papers/ wherever the folder is moved.
+    pj.Packet(dest, {"paper": paper, "reader": reader, "prompt_version": ex.prompt_version(),
+                     "sha256": rec.get("sha256", ""), "finished": None, "views_recorded": True}).save_meta()
+    return dest
+
+
+def open_job(folder: Path) -> pj.Packet:
+    folder = Path(folder)
+    if not (folder / "meta.json").exists():
+        raise pj.ProjectError(f"{folder} is not a job folder")
+    return pj.Packet(folder, json.loads((folder / "meta.json").read_text(encoding="utf-8")))
+
+
+def _room_left(said: str) -> int | None:
+    """Tokens left for the answer, from vLLM's refusal of a request longer than the model's context."""
+    total = re.search(r"maximum context length is (\d+)", said)
+    # vLLM fits the answer to the room left on its own; it refuses only a prompt longer than the context.
+    used = re.search(r"prompt contains (?:at least )?(\d+) input tokens", said)
+    if not total or not used:
+        return None
+    return int(total.group(1)) - int(used.group(1)) - 64
+
+
+NUMBER_FIELD = re.compile(r'"(value|value_printed|uncertainty|uncertainty_printed)"\s*:\s*(-?[0-9][0-9.eE+-]*)')
+
+
+def parse_reply(text: str) -> tuple[list[dict], list[str], bool]:
+    """Rows, lines that are not a JSON object, and whether the page was closed with the END line."""
+    rows, bad, ended = [], [], False
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("```"):
+            continue
+        if line.upper().startswith(END):
+            ended = True
+            break
+        try:
+            # strict=False: a quote copied exactly from a text layer can hold a control character (one test paper
+            # stores its minus as byte 02), which strict JSON refuses inside a string.
+            r = json.loads(line, strict=False)
+        except json.JSONDecodeError:
+            bad.append(line)
+            continue
+        if isinstance(r, dict):
+            # A value written as a JSON number keeps the digits the model wrote: 4.10 stays 4.10, not 4.1.
+            for k, literal in NUMBER_FIELD.findall(line):
+                if not isinstance(r.get(k), str):
+                    r[k] = literal
+            rows.append(r)
+        else:
+            bad.append(line)
+    return rows, bad, ended
+
+
+def _system(pk: pj.Packet, pages: int, whole_text: bool) -> str:
+    rec = pk.paper_list
+    examples = pk.folder / "example_rows.jsonl"
+    parts = [LOCAL_NOTE,
+             f"# The paper\n\npaper: {rec['file'][:-4]}\nledger_id: {rec['ledger_id']}\ndoi: {rec['doi']}\n"
+             f"pages: {pages}\n",
+             (pk.folder / "PROMPT.md").read_text(encoding="utf-8")]
+    rules = pk.folder / "LOCAL_RULES.md"
+    if rules.exists():
+        # The project's refined rules, condensed to fit a local model's context.
+        parts.append(rules.read_text(encoding="utf-8"))
+    if examples.exists():
+        parts.append("# Example rows\n\n" + examples.read_text(encoding="utf-8"))
+    if whole_text:
+        # One page alone hides what a table's columns, a sample name or a method mean; the rest of the paper says.
+        text = "\n".join(f"--- p.{p} ---\n{pj.page_text(pk, p)}" for p in range(1, pages + 1))
+        parts.append("# Text layer of the whole paper, for context only\n\nNever take a value from it.\n\n" + text)
+    return "\n\n".join(parts)
+
+
+def _page_message(pk: pj.Packet, page: int, pages: int, zoom: float) -> dict:
+    png, _ = pj.page_png(pk, page, zoom)
+    pj.record_view(pk, page, zoom, None, False)
+    words = (f"Page {page} of {pages} (p.{page}). Its text layer, for copying quotes:\n\n{pj.page_text(pk, page)}\n\n"
+             f"Write the rows of every value on this page, then {END}.")
+    return {"role": "user", "content": [{"type": "text", "text": words},
+                                        {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{png}"}}]}
+
+
+def _complete_lines(text: str) -> str:
+    """A cut-off reply without its last, unfinished line."""
+    return text if text.endswith("\n") else text[:text.rfind("\n") + 1]
+
+
+def _read_page(model: Model, base: list[dict], max_parts: int) -> tuple[list[dict], list[str], bool]:
+    messages, rows, bad = list(base), [], []
+    for _ in range(max_parts):
+        text, cut = model.ask(messages)
+        if cut:
+            text = _complete_lines(text)
+        got, wrong, ended = parse_reply(text)
+        rows += got
+        bad += wrong
+        if ended or not cut:
+            return rows, bad, True
+        if not got:
+            return rows, bad, False  # nothing whole fits in one answer; asking again would repeat it
+        messages += [{"role": "assistant", "content": text},
+                     {"role": "user", "content": "Your answer was cut off. Go on with the next row after the last "
+                                                 f"one above. Do not repeat a row. End with {END}."}]
+    return rows, bad, False
+
+
+def _complete_page(model: Model, base: list[dict], rows: list[dict], max_parts: int) -> list[dict]:
+    """One more pass over the page for values that have no row yet. Models tend to stop a long table early."""
+    written = "\n".join(f"{r.get('location', '')} | {r.get('quantity', '')} | {r.get('value', '')}" for r in rows)
+    ask = ("These are the rows you wrote for this page (location | quantity | value):\n\n" + (written or "(none)") +
+           "\n\nLook at the page image again. Go through every table line by line, every column this protocol keeps, "
+           "and every paragraph. Write the rows still missing, whole, one JSON object per line, then "
+           f"{END}. If nothing is missing, write {END} alone.")
+    got, _, _ = _read_page(model, [*base, {"role": "user", "content": ask}], max_parts)
+    have = {(str(r.get("location")), str(r.get("value"))) for r in rows}
+    return [r for r in got if (str(r.get("location")), str(r.get("value"))) not in have]
+
+
+# Words for a column that gives no entry. NONE is not among them: in the protocol it is the code of a kept value that
+# has no ORCHID code yet (a heat of reaction); reading it as "not kept" once lost two whole columns of heats.
+NOT_KEPT = {"state", "not_kept", "not kept"}
+
+
+def _tables(model: Model, base: list[dict]) -> list[dict]:
+    """The page's data tables: label, number of data lines, and every column with the property code it holds. Asking
+    for every column, each with a decision, keeps a model from leaving a kept column out without saying so."""
+    ask = ("Do not write rows now. List every data table on this page, one JSON object per line: "
+           '{"table": "Table 2", "lines": <number of data lines>, "columns": [{"heading": "<the column heading as '
+           'printed>", "code": "<the property code this protocol gives its values (NONE with the topic for a kept '
+           'value without a code), or state when the column gives the condition each line was measured at '
+           '(temperature, composition, sample), or not_kept when this protocol keeps none of its values>", "why": '
+           '"<for state or not_kept: which rule or table of the protocol says so>"}]}. A measured or calculated '
+           'pressure, heat, entropy, Gibbs energy or equilibrium constant is a value, not a state. Name every column of '
+           f"the table, left to right, also the ones not kept. Count the lines from the image. Then {END}. A page "
+           f"without a data table gets {END} alone.")
+    text, _ = model.ask([*base, {"role": "user", "content": ask}])
+    out = []
+    for t in parse_reply(text)[0]:
+        if not isinstance(t.get("table"), str):
+            continue
+        cols = t.get("columns")
+        if isinstance(cols, list):
+            keep = [str(c.get("heading")) for c in cols if isinstance(c, dict) and c.get("heading")
+                    and str(c.get("code", "")).strip().lower() not in NOT_KEPT]
+            left = [{"heading": str(c.get("heading")), "code": str(c.get("code")), "why": str(c.get("why", ""))}
+                    for c in cols if isinstance(c, dict) and str(c.get("code", "")).strip().lower() in NOT_KEPT]
+        else:
+            keep, left = [str(c) for c in t.get("keep") or []], []
+        if keep:
+            out.append({"table": t["table"].strip(), "lines": t.get("lines"), "keep": keep, "not_kept": left})
+    return out
+
+
+def _in_table(r: dict, label: str) -> bool:
+    # "Table I" must not take "Table II" rows.
+    return re.search(re.escape(label) + r"(?!\w|\.\d)", str(r.get("location", ""))) is not None
+
+
+def _project_rules(folder: Path, numbers: tuple[int, ...]) -> str:
+    """Project rules quoted word for word from the job's LOCAL_RULES.md, for a request where they decide the answer."""
+    path = folder / "LOCAL_RULES.md"
+    if not path.exists():
+        return ""
+    text = path.read_text(encoding="utf-8")
+    found = [m.group(0).strip() for n in numbers
+             if (m := re.search(rf"(?ms)^{n}\. .*?(?=^\d+\. |\Z)", text))]
+    return "\n\n".join(found)
+
+
+# Hyphen, minus, en dash, em dash: old typeset tables print the minus of a heading as an em dash.
+MINUS_HEADING = re.compile(r"^\s*[-\u2212\u2013\u2014]")
+
+
+def _read_tables(model: Model, base: list[dict], tables: list[dict], max_parts: int,
+                 folder: Path | None = None) -> list[dict]:
+    """Every kept column of every table, asked for one column at a time, since models drop whole columns. A column whose
+    heading carries a minus gets the project's rules on that sign quoted with the request: among seventy rules the
+    model loses them (a test run wrote a whole column of such values without the minus)."""
+    sign_rules = _project_rules(folder, (9, 38, 52)) if folder else ""
+    rows = []
+    for t in tables:
+        for col in t["keep"]:
+            ask = (f"Write the rows of column \"{col}\" of {t['table']} on this page: one row for every data line of the "
+                   f"table ({t['lines']} lines), in the order printed, each value exactly as printed, and a row for a "
+                   f"printed average or selected value of the column. `location` names the table, the line and the "
+                   f"column. Only this column. Then {END}.")
+            if sign_rules and MINUS_HEADING.match(col):
+                ask += f"\n\nThis heading carries a minus. The project's rules on it:\n\n{sign_rules}"
+            got, _, _ = _read_page(model, [*base, {"role": "user", "content": ask}], max_parts)
+            rows += [r for r in got if not _is_figure(r) and not _is_misprint(r)]
+    return rows
+
+
+def _read_text(model: Model, base: list[dict], max_parts: int) -> list[dict]:
+    """On a page with a table, the running text gets a request of its own: a model that wrote both tables of a page in
+    full left out every value in the paragraphs beside them (heats of reaction, a heat of sublimation, dissociation
+    energies)."""
+    ask = ("Now only the running text of this page: the paragraphs, footnotes and equations, not the tables. Write a row "
+           "for every value there that this protocol keeps (measured, derived, selected or cited), also a value already "
+           "given in a table when the text states it again with its own words or a different number of digits. "
+           f"`location` names the column of text. Then {END}. Text with no such value gets {END} alone.")
+    got, _, _ = _read_page(model, [*base, {"role": "user", "content": ask}], max_parts)
+    return [r for r in got if not _is_figure(r) and not _is_misprint(r) and not _is_page_note(r)]
+
+
+FIGURE_SYSTEM = ("You read figures of scientific papers for a thermodynamic database. You give axis calibrations and "
+                 "the positions of data markers as JSON, nothing else.")
+
+
+def _json_object(text: str) -> dict | None:
+    """The first JSON object in a reply, also when the model wraps it in a code fence or a sentence."""
+    start = text.find("{")
+    while start != -1:
+        try:
+            got, _ = json.JSONDecoder().raw_decode(text[start:])
+            if isinstance(got, dict):
+                return got
+        except json.JSONDecodeError:
+            pass
+        start = text.find("{", start + 1)
+    return None
+
+
+def _figure_view(pk: pj.Packet, page: int, box: list, zoom: float) -> tuple[list[float], float, str, int, int]:
+    """The clip of a figure box (0 to 1000 of the page) with a margin, its image, and the image size in pixels."""
+    x0, y0, x1, y1 = (float(v) / 1000 for v in box)
+    m = 0.02
+    clip = [max(0.0, x0 - m), max(0.0, y0 - m), min(1.0, x1 + m), min(1.0, y1 + m)]
+    if not (clip[0] < clip[2] and clip[1] < clip[3]):
+        raise ValueError(f"figure box {box} is empty")
+    png, used = pj.page_png(pk, page, zoom, clip)
+    import base64
+    pix = pymupdf.Pixmap(base64.b64decode(png))
+    return clip, used, png, pix.width, pix.height
+
+
+def _read_figure(model: Model, page_base: list[dict], pk: pj.Packet, page: int, rec: dict,
+                 zoom: float = 4.0) -> tuple[list[dict], str]:
+    """Rows of one figure: the model gives ticks, markers and the labels of each series; values come from digitise."""
+    fig = str(rec.get("figure_to_read", "the figure"))
+    try:
+        clip, used, png, w, h = _figure_view(pk, page, rec.get("box") or [], zoom)
+    except (ValueError, TypeError, pj.ProjectError) as e:
+        return [], f"no usable box: {e}"
+    pj.record_view(pk, page, used, clip, False)
+    image = {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{png}"}}
+    ask = (f"This is {fig} of page {page} of the paper {pk.paper_list['file'][:-4]} ({pk.paper_list['ledger_id']}). "
+           "Give two labelled ticks of each axis and the position of every data marker of the series this protocol "
+           'keeps, as one JSON object: {"figure", "x_axis": [[x, tick value], [x, tick value]], "y_axis": [[y, tick '
+           'value], [y, tick value]], "log_x", "log_y", "points": [{"series": <as the legend names it>, "at": [x, y]}]}. '
+           "Positions are 0 to 1000 of the image width (x) and height (y), from the top left.")
+    text, _ = model.ask([{"role": "system", "content": FIGURE_SYSTEM},
+                         {"role": "user", "content": [image, {"type": "text", "text": ask}]}])
+    cal = _json_object(text)
+    if not cal or not cal.get("points"):
+        return [], "no axes or markers in the answer"
+    px = lambda v: v * w / 1000  # noqa: E731
+    py = lambda v: v * h / 1000  # noqa: E731
+    try:
+        xa = [[px(float(p)), float(v)] for p, v in cal["x_axis"]]
+        ya = [[py(float(p)), float(v)] for p, v in cal["y_axis"]]
+        series = {}
+        for pt in cal["points"]:
+            series.setdefault(str(pt.get("series", "series")), []).append([px(float(pt["at"][0])), py(float(pt["at"][1]))])
+        read = {s: fg.digitise(page, used, clip, xa, ya, pts, bool(cal.get("log_x")), bool(cal.get("log_y")),
+                               figure=fig) for s, pts in series.items()}
+    except (KeyError, TypeError, ValueError, IndexError) as e:
+        return [], f"axes or markers not usable: {e}"
+    # The labels of each series, asked once, in the page's own conversation so the protocol and the page are known.
+    listing = "\n".join(f"- {s}: {len(v)} markers" for s, v in read.items())
+    ask = (f"The program read these series off {fig}:\n{listing}\n\nFor each series write one JSON object on its own "
+           'line with the fields of a row except value, value_printed, uncertainty fields, location, row and figure, '
+           'and two more: "series" (the name above) and "value_axis" ("y" when the property is on the y axis, "x" '
+           'when it is on the x axis), and "other_axis" (what the other axis is, with its unit, e.g. "T / K"). '
+           f'`quote` is the start of the figure caption copied from the text layer. Then {END}.')
+    # Text only: the page image is already in this conversation, and the server takes one image per request.
+    text, _ = model.ask([*page_base, {"role": "user", "content": ask}])
+    labels = {str(t.get("series")): t for t in parse_reply(text)[0] if isinstance(t, dict)}
+    rows = []
+    for s, points in read.items():
+        t = labels.get(s)
+        if t is None:
+            continue
+        axis = "x" if t.get("value_axis") == "x" else "y"
+        other = str(t.get("other_axis", "")).strip()
+        for n, p in enumerate(points, 1):
+            row = {k: v for k, v in t.items() if k not in ("series", "value_axis", "other_axis")}
+            f = dict(p[f"figure_for_{axis}"])
+            if other:
+                f["at"] = f"{other} = {p['y' if axis == 'x' else 'x']}"
+            row.update(value=p[axis], value_printed="", uncertainty="not stated", uncertainty_printed="",
+                       uncertainty_meaning="not stated", location=f"p.{page}, {fig}, {s}, marker {n}", figure=f,
+                       image_checked=f"p.{page}")
+            rows.append(row)
+    return rows, f"{len(rows)} values from {len(read)} series"
+
+
+def _place(r: dict) -> tuple[str, str] | None:
+    """Page, table and line of a table row, whatever words the model used around them."""
+    loc = str(r.get("location", ""))
+    page = re.search(r"p\.\s*(\d+)", loc)
+    table = re.search(r"Table\s+([\w.]+?)(?=[,;\s(]|$)", loc)
+    # A line is named by its number or by its label (a composition, a sample name), up to the next comma.
+    line = re.search(r"\b(?:line|row)\s+([^,;(]+?)\s*(?=[,;(]|$)", loc)
+    if not (page and table and line):
+        return None
+    # The column counts too: an end member's mixing enthalpy prints 0 in two columns of one line, two entries.
+    column = re.search(r"\bcolumn\s+(.+)$", loc)
+    column = re.sub(r"[^a-z0-9]", "", column.group(1).lower()) if column else ""
+    return f"{page.group(1)}|{table.group(1)}|{line.group(1)}|{column}", str(r.get("value", "")).replace(" ", "")
+
+
+def _on_page(tables: list[dict], page_text: str) -> list[dict]:
+    """The tables the page itself prints. A model that has the whole paper's text in view lists the paper's tables
+    on every page and then writes their rows from that text; a table whose label is not in this page's text layer is
+    not on this page. A page with no text layer (a scan) cannot be checked, so its list stands."""
+    if not page_text.strip():
+        return tables
+    # The label starts a line where the table is printed ("Table I", "TABLE 2. Enthalpies ..."); running text that
+    # refers to it ("are shown in Table I for") does not put the table on the page.
+    return [t for t in tables
+            if re.search(r"(?im)^[ \t]*" + re.escape(str(t.get("table", "")).strip()) + r"(?!\w|\.\d)", page_text)]
+
+
+def _drop_repeats(rows: list[dict]) -> tuple[list[dict], list[dict]]:
+    """One row per place (page, table, line, column) and value, and the copies dropped. The column and check passes
+    often rewrite a row the page already has; a copy that names its column differently stays, since losing a value is
+    worse than keeping a copy."""
+    seen, out, dropped = set(), [], []
+    for r in rows:
+        key = _place(r) or (re.sub(r"\s+", " ", str(r.get("location", ""))).strip().lower(),
+                            str(r.get("value", "")).replace(" ", ""), str(r.get("quantity", "")).strip().lower())
+        if key in seen:
+            dropped.append(r)
+        else:
+            seen.add(key)
+            out.append(r)
+    return out, dropped
+
+
+def _new_values(have: list[dict], more: list[dict]) -> list[dict]:
+    """Rows of `more` whose value the rows in `have` do not already hold as often, counted per table and value."""
+    def key(r):
+        table = re.search(r"Table\s+[\w.]+?(?=[,;\s]|$)", str(r.get("location", "")))
+        return (table.group(0) if table else "", str(r.get("value", "")).replace(" ", ""))
+    left = {}
+    for r in have:
+        left[key(r)] = left.get(key(r), 0) + 1
+    out = []
+    for r in more:
+        k = key(r)
+        if left.get(k, 0) > 0:
+            left[k] -= 1
+        else:
+            out.append(r)
+    return out
+
+
+def _is_misprint(r: dict) -> bool:
+    return "what" in r and "quantity" not in r and "value" not in r
+
+
+def _is_page_note(r: dict) -> bool:
+    return "page_note" in r
+
+
+def _is_figure(r: dict) -> bool:
+    return "figure_to_read" in r
+
+
+def _page_errors(pk: pj.Packet, first_line: int) -> dict[int, str]:
+    out = {}
+    for line in pj.check(pk)["error_lines"]:
+        m = ERROR_LINE.match(line)
+        if m and int(m.group(1)) >= first_line:
+            out[int(m.group(1))] = m.group(2)
+    return out
+
+
+def _fix_page(model: Model, pk: pj.Packet, base: list[dict], first_line: int, rounds: int) -> int:
+    """Ask for corrected rows until the checker passes this page's rows or the rounds run out. Returns what is left."""
+    errors = _page_errors(pk, first_line)
+    for _ in range(rounds):
+        if not errors:
+            break
+        lines = [x for x in pk.output.read_text(encoding="utf-8").splitlines() if x.strip()]
+        listing = "\n".join(f"line {n}: {why}\n{lines[n - 1]}" for n, why in sorted(errors.items()))
+        ask = (f"The checker refused these rows of this page:\n\n{listing}\n\nLook at the page image again and answer "
+               f"with each corrected row, whole, one JSON object per line, keeping its `row` number. Then {END}.")
+        text, _ = model.ask([*base, {"role": "user", "content": ask}])
+        fixed = {r.get("row"): r for r in parse_reply(text)[0]}
+        replace = [{"line": n, "row": fixed[n]} for n in errors if n in fixed]
+        if not replace:
+            break
+        pj.fix_lines(pk, replace, [])
+        errors = _page_errors(pk, first_line)
+    return len(errors)
+
+
+def _other_pages_text(pdf: Path, page: int) -> str:
+    with pymupdf.open(pdf) as doc:
+        return "".join(doc[i].get_text() for i in range(doc.page_count) if i != page - 1)
+
+
+def _move_off_page(pk: pj.Packet, first_line: int, page: int) -> int:
+    """Rows of this page that came from another page go to off_page.jsonl; that page is read in its own turn. A row
+    moves only when, after the fix rounds, the checker still cannot find its printed digits on this page and they
+    are printed on another page: a text layer can lose digits the image shows, and such a row stays."""
+    # The checker joins a row's errors with "; ", so the message can stand anywhere in the line.
+    off = re.compile(rf"(?:^|; )value_printed number (\S+) is not printed on p\.{page}\b")
+    errors = {n: m.group(1) for n, why in _page_errors(pk, first_line).items() if (m := off.search(why))}
+    if not errors:
+        return 0
+    elsewhere = re.sub(r"\s+", "", _other_pages_text(pk.pdf, page))
+    moved = {n for n, digits in errors.items() if digits in elsewhere}
+    if not moved:
+        return 0
+    lines = [x for x in pk.output.read_text(encoding="utf-8").splitlines() if x.strip()]
+    with (pk.folder / "off_page.jsonl").open("a", encoding="utf-8") as f:
+        for n in sorted(moved):
+            f.write(json.dumps({**json.loads(lines[n - 1]), "page_seen": page,
+                                "why": f"digits {errors[n]} are printed on another page, not on p.{page}"},
+                               ensure_ascii=False) + "\n")
+    pj.fix_lines(pk, [], sorted(moved))
+    return len(moved)
+
+
+def read_job(folder: Path, model: Model, zoom: float = 2.0, fix_rounds: int = 2, max_parts: int = 30,
+             whole_text: bool = True, complete: bool = True, by_column: bool = True,
+             read_figures: str = "easy") -> dict:
+    """Read every page of a job that has not been read yet. Safe to run again after a job was cut off."""
+    pk = open_job(folder)
+    log_path = pk.folder / "local_reader.json"
+    log = json.loads(log_path.read_text(encoding="utf-8")) if log_path.exists() else {"model": model.name, "pages": {}}
+    if log["model"] != model.name:
+        raise pj.ProjectError(f"this job was started with {log['model']}; one reading is one model")
+    with pymupdf.open(pk.pdf) as doc:
+        pages = doc.page_count
+    system = {"role": "system", "content": _system(pk, pages, whole_text)}
+    for page in range(1, pages + 1):
+        if str(page) in log["pages"]:
+            continue
+        start = time.time()
+        base = [system, _page_message(pk, page, pages, zoom)]
+        refused = []
+
+        def attempt(step, default):
+            # One refused request costs that step of the page, not the paper: what the other steps read is kept and
+            # the server's reason is logged with the page.
+            try:
+                return step()
+            except Refused as e:
+                refused.append(str(e))
+                return default
+
+        got, bad, closed = attempt(lambda: _read_page(model, base, max_parts), ([], [], False))
+        tables = _on_page(attempt(lambda: _tables(model, base), []), pj.page_text(pk, page)) if by_column else []
+        if tables:
+            # Both passes count: the model's list of columns can be wrong, so the column pass only adds what the free
+            # pass did not write. A value printed twice in a table stays twice.
+            got += _new_values(got, attempt(lambda: _read_tables(model, base, tables, max_parts, pk.folder), []))
+            got += _new_values(got, attempt(lambda: _read_text(model, base, max_parts), []))
+        extra = attempt(lambda: _complete_page(model, base, [r for r in got if not _is_figure(r)
+                                                             and not _is_page_note(r)], max_parts),
+                        []) if complete else []
+        figure_notes = {}
+        for f in [r for r in got + extra if _is_figure(r)]:
+            wanted = read_figures == "all" or (read_figures == "easy" and f.get("difficulty") == "easy")
+            if wanted and f.get("data") == "measured":
+                try:
+                    frows, figure_notes[str(f.get("figure_to_read"))] = _read_figure(model, base, pk, page, f)
+                except (urllib.error.HTTPError, Refused) as e:
+                    # The figure stays flagged for a reader agent; the rest of the paper goes on.
+                    why = e.code if isinstance(e, urllib.error.HTTPError) else str(e)[:300]
+                    frows, figure_notes[str(f.get("figure_to_read"))] = [], f"refused by the server: {why}"
+                extra += frows
+                f["read_here"] = bool(frows)
+        # A record with neither a quantity nor a value, nor a misprint or figure, is not a row.
+        notes = [r for r in got + extra if _is_page_note(r)]
+        if notes:
+            # The last note of the page stands: a check pass may write a fuller one.
+            with (pk.folder / "page_notes.jsonl").open("a", encoding="utf-8") as f:
+                f.write(json.dumps({**notes[-1], "page_seen": page}, ensure_ascii=False) + "\n")
+        got = [r for r in got + extra if not _is_page_note(r)
+               and (_is_figure(r) or _is_misprint(r) or "quantity" in r or "value" in r)]
+        figures = list({str(r.get("figure_to_read")): r for r in got if _is_figure(r)}.values())
+        misprints = [r for r in got if _is_misprint(r) and not _is_figure(r)]
+        rows, repeats = _drop_repeats([r for r in got if not _is_misprint(r) and not _is_figure(r)])
+        if repeats:
+            with (pk.folder / "repeats_dropped.jsonl").open("a", encoding="utf-8") as f:
+                f.writelines(json.dumps({**r, "page_seen": page}, ensure_ascii=False) + "\n" for r in repeats)
+        if figures:
+            # Figures are sorted, not read, in this run: easy ones for a figure step, hard ones for a reader agent.
+            with (pk.folder / "figures_to_read.jsonl").open("a", encoding="utf-8") as f:
+                for r in figures:
+                    f.write(json.dumps({**r, "page_seen": page}, ensure_ascii=False) + "\n")
+        before = len(pj._jsonl(pk.output)) if pk.output.exists() else 0
+        for n, r in enumerate(rows, before + 1):
+            r["row"] = n
+        if rows:
+            pj.write_lines(pk, pk.output, rows, "append")
+        if misprints:
+            pj.write_lines(pk, pk.misprints, misprints, "append")
+        left = attempt(lambda: _fix_page(model, pk, base, before + 1, fix_rounds), None) if rows else 0
+        if left is None:
+            left = len(_page_errors(pk, before + 1))
+        moved = _move_off_page(pk, before + 1, page) if rows else 0
+        left -= moved
+        log["pages"][str(page)] = {"rows": len(rows), "page_note": bool(notes), "tables": tables,
+                                   "added_on_check": len(extra),
+                                   "figures_read": figure_notes,
+                                   "misprints": len(misprints),
+                                   "figures": len(figures), "not_json": bad,
+                                   "closed": closed, "errors_left": left, "off_page": moved, "refused": refused,
+                                   "seconds": round(time.time() - start, 1)}
+        log["usage"] = {k: log.get("usage", {}).get(k, 0) + v for k, v in model.usage.items()}
+        model.usage = dict.fromkeys(model.usage, 0)
+        log_path.write_text(json.dumps(log, indent=1), encoding="utf-8")
+    result = pj.check(pk)
+    return {"job": str(pk.folder), "model": model.name, "pages": pages,
+            "rows": sum(p["rows"] for p in log["pages"].values()), "errors": result["errors"],
+            "warnings": len(result["warnings"]), "pages_not_closed": [p for p, v in log["pages"].items()
+                                                                       if not v["closed"]],
+            "not_json_lines": sum(len(v["not_json"]) for v in log["pages"].values()), "usage": log.get("usage", {})}
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="python -m parallax.local_reader", description=__doc__.splitlines()[0])
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    job = sub.add_parser("job", help="build a job folder for one reading of one paper")
+    job.add_argument("--project", required=True, type=Path, help="the extractor folder that lists the paper")
+    job.add_argument("--paper", required=True)
+    job.add_argument("--reader", required=True, choices=["A", "B", "S"])
+    job.add_argument("--to", required=True, type=Path)
+    job.add_argument("--profile", help="read with a prompt shipped with parallax, e.g. orchid_entries")
+    job.add_argument("--rules", type=Path, help="a file of project rules, copied word for word to LOCAL_RULES.md")
+    read = sub.add_parser("read", help="read a job folder with a model")
+    read.add_argument("folder", type=Path)
+    read.add_argument("--url", required=True, help="e.g. http://localhost:8000/v1")
+    read.add_argument("--model", required=True)
+    read.add_argument("--max-tokens", type=int, default=8000)
+    read.add_argument("--zoom", type=float, default=2.0)
+    read.add_argument("--fix-rounds", type=int, default=2)
+    read.add_argument("--no-whole-text", action="store_true",
+                      help="leave the whole paper's text layer out of the system prompt, for a model with a short context")
+    read.add_argument("--read-figures", choices=["none", "easy", "all"], default="easy",
+                      help="which named figures the model reads itself (the rest stay flagged for a reader agent)")
+    args = ap.parse_args(argv)
+    try:
+        if args.cmd == "job":
+            print(make_job(pj.Extraction(args.project), args.paper, args.reader, args.to, args.profile, args.rules))
+        else:
+            out = read_job(args.folder, Model(args.url, args.model, args.max_tokens), args.zoom, args.fix_rounds,
+                           whole_text=not args.no_whole_text, read_figures=args.read_figures)
+            print(json.dumps(out, indent=1))
+    except pj.ProjectError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

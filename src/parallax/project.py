@@ -63,6 +63,30 @@ the effort it takes is never a reason to stop or to finish as partial. Write a l
 per `reader_write_rows` call and go on until its last line. `partial` is only for a reading the system cuts off; a
 partial reading is reopened and you go on until it is done. The comparison refuses a partial reading.
 """
+ENTRIES_NOTE = """\
+# How you work in this run
+
+You work only through the parallax reader tools, with the key you were given:
+- copying a quote: `reader_page_text` (copy quotes from it exactly)
+- viewing a page: `reader_page_image` (zoom and clip for small print)
+- writing rows: `reader_write_rows`; misprints: `reader_write_misprints`
+- checking: `reader_check`, until it reports 0 rows with errors
+- fixing the rows it names: `reader_fix_rows`, by line number (replace or delete); never resend the whole file
+- the end of the work: `reader_finish`, with status done or partial
+There is no other reader's work, no settled file and no earlier reading for you to see.
+
+This reading follows the ORCHID-entries protocol of the prompt below: the values an assessment needs. Where your own
+instructions say that every printed number gets a row and that every figure marker is read, they mean, in this
+reading, every value the prompt below writes: a value with an ORCHID property code, or a calorimetric value the
+prompt lists under code NONE. Any other value gets no row. A figure is read with `reader_digitise` only where it
+shows such a value that is printed nowhere else. View every page all the same; an entry can sit in any table,
+caption, figure or sentence.
+
+Inside that scope there is no volume limit. Every entry of every table gets its row, also in a table of hundreds of
+lines; write a long table in batches of about 50 rows per `reader_write_rows` call and go on until its last line.
+`partial` is only for a reading the system cuts off. Your finishing note names each table and figure you wrote no
+row for and what it holds; `reader_finish` refuses done until it does.
+"""
 EXTRACTOR_README = """\
 # {name}
 
@@ -149,14 +173,25 @@ def verified(path: Path, sha: str) -> Path:
 
 
 # ---------------------------------------------------------------- projects
+def reader_profiles() -> list[str]:
+    """The bundled reader prompts a project can start from."""
+    return sorted(p.name for p in PROFILES.iterdir() if (p / "PROMPT.md").exists() and p != SCOUT_PROFILE)
+
+
 def create_project(location: Path, name: str, prompt: Path | None = None, examples: Path | None = None,
-                   description: str = "") -> Path:
-    """A new project folder at location/name with its prompt: the given file, or the bundled default profile."""
+                   description: str = "", profile: str | None = None) -> Path:
+    """A new project folder at location/name with its prompt: the given file, a bundled profile by name, or the
+    default profile."""
     folder = config.project_folder(name, Path(location))
     if (folder / config.PROJECT_FILE).exists():
         raise ProjectError(f"{folder} is already a parallax project")
+    if profile and prompt is not None:
+        raise ProjectError("give a prompt file or a profile, not both")
+    if profile and profile not in reader_profiles():
+        raise ProjectError(f"no profile {profile!r}; the profiles are {', '.join(reader_profiles())}")
     if prompt is None:
-        prompt, examples = PROFILES / DEFAULT_PROFILE / "PROMPT.md", PROFILES / DEFAULT_PROFILE / "example_rows.jsonl"
+        prompt = PROFILES / (profile or DEFAULT_PROFILE) / "PROMPT.md"
+        examples = prompt.with_name("example_rows.jsonl")
     if not Path(prompt).exists():
         raise ProjectError(f"{prompt} does not exist")
     (folder / "prompt").mkdir(parents=True, exist_ok=True)
@@ -211,6 +246,16 @@ class Packet:
         if self.meta.get("pdf"):
             return verified(Path(self.meta["pdf"]), self.meta.get("sha256", ""))
         return self.folder / "papers" / self.paper_list["file"]  # packets made before PDFs stayed in place
+
+    @property
+    def scope(self) -> str | None:
+        """The protocol this reading follows, from the prompt the packet was packed with."""
+        prompt = self.folder / "PROMPT.md"
+        return checker.prompt_scope(prompt.read_text(encoding="utf-8")) if prompt.exists() else None
+
+    @property
+    def working_note(self) -> str:
+        return ENTRIES_NOTE if self.scope == checker.ORCHID_ENTRIES else WORKING_NOTE
 
     @property
     def output(self) -> Path:
@@ -1014,6 +1059,35 @@ def figure_gaps(pk: Packet) -> list[str]:
     return out
 
 
+def entries_gaps(pk: Packet, note: str) -> list[str]:
+    """Why a reading of the ORCHID-entries protocol cannot be done yet. Most of a paper is outside that protocol, so
+    the reader shows it looked: every page viewed as an image, and every table and figure without a row named in
+    the finishing note with what it holds. The two readers' lists are compared like their rows."""
+    out = []
+    if pk.meta.get("views_recorded"):
+        with pymupdf.open(pk.pdf) as doc:
+            pages = len(doc)
+        unviewed = sorted(set(range(1, pages + 1)) - viewed_pages(pk))
+        if unviewed:
+            out.append("pages never viewed with reader_page_image: " + ", ".join(f"p.{p}" for p in unviewed))
+    checker.CACHE.clear()
+    paper = checker.load(pk.pdf)
+    rows = _jsonl(pk.output) if pk.output.exists() else []
+    # Figures by their captions, so a sentence that mentions another paper's Fig. 2 asks for nothing; a table has
+    # no such test, and a mentioned table is named in the note like a printed one.
+    from .figures import figure_pages
+    places = checker.row_places(rows)
+    silent = [f"Table {n}" for word, pat, n in checker.places_without_rows(rows, paper)
+              if word == "table" and not checker.points_at(pat, n, note)]
+    silent += [f"Fig. {n}" for n in sorted(figure_pages(pk.pdf)[0], key=lambda s: (len(s), s))
+               if not checker.points_at(checker.FIGURE_WORD, n, places)
+               and not checker.points_at(checker.FIGURE_WORD, n, note)]
+    if silent:
+        out.append("the note does not name these places you wrote no row for (say what each holds, as 'Table 2: "
+                   "sample masses'): " + ", ".join(silent))
+    return out
+
+
 def write_lines(pk: Packet, path: Path, records: list[dict], mode: str) -> int:
     if pk.meta.get("finished"):
         raise ProjectError("this reading is finished; it can no longer be changed")
@@ -1088,7 +1162,8 @@ def check(pk: Packet) -> dict:
     pdf = pk.pdf
     with contextlib.redirect_stdout(buf):
         checker.CACHE.clear()
-        checker.main(["--misprints", str(pk.misprints), *files], pk.folder, pdf.parent)
+        scope = ["--scope", pk.scope] if pk.scope else []
+        checker.main(["--misprints", str(pk.misprints), *scope, *files], pk.folder, pdf.parent)
     lines = buf.getvalue().splitlines()
     errors = [x for x in lines if x.startswith("ERROR")]
     return {"errors": len(errors), "warnings": [x for x in lines if x.startswith("WARN")], "error_lines": errors[:200],
@@ -1105,7 +1180,10 @@ def finish(project: Extraction, pk: Packet, status: str, note: str = "") -> dict
         raise ProjectError(f"{result['errors']} rows with errors; fix them or finish as partial with a note")
     # Readers called readings done with whole figure pages never viewed, or a figure without a row (four papers,
     # each a wasted comparison); a figure with nothing to read still gets its `figure only` row.
-    if status == "done" and (gaps := figure_gaps(pk)):
+    if status == "done" and pk.scope == checker.ORCHID_ENTRIES:
+        if gaps := entries_gaps(pk, note):
+            raise ProjectError("not done: " + "; ".join(gaps))
+    elif status == "done" and (gaps := figure_gaps(pk)):
         raise ProjectError("not done: " + "; ".join(gaps) + ". View each such page with reader_page_image and write "
                            "the rows of every figure on it; a figure with nothing to read (a schematic, a micrograph) "
                            "gets one `figure only` row with the figure in its location")

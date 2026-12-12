@@ -124,15 +124,19 @@ def list_projects() -> dict:
 
 
 def new_project(name: str, location: str | None = None, first_extractor: str = "main",
-                prompt_file: str | None = None, from_folder: str | None = None) -> dict:
+                prompt_file: str | None = None, from_folder: str | None = None,
+                profile: str | None = None) -> dict:
     """Start a project: a folder named name at the location, with its prompt and a first extractor folder. Ask the
     user for the location (suggest Downloads) and the project's name first. prompt_file: a prompt to start from
-    (default: the bundled oxide thermochemistry prompt). from_folder: an existing extraction folder (paper_list.csv
-    and papers/) whose PDFs are entered where they sit. The new extractor folder becomes the current one."""
+    (default: the bundled oxide thermochemistry prompt). profile: a bundled prompt by name instead of a file:
+    "oxide_thermochemistry", the full protocol (every printed value), or "orchid_entries", the short protocol (only
+    values with an ORCHID property code, nothing read off figures; cheaper, for when the ORCHID entries are all that
+    is needed). from_folder: an existing extraction folder (paper_list.csv and papers/) whose PDFs are entered where
+    they sit. The new extractor folder becomes the current one."""
     def run():
         global CURRENT
         loc = config.set_location(Path(location)) if location else config.require_location()
-        folder = pj.create_project(loc, name, Path(prompt_file) if prompt_file else None)
+        folder = pj.create_project(loc, name, Path(prompt_file) if prompt_file else None, profile=profile)
         ex = pj.create_extractor(folder, first_extractor, Path(from_folder) if from_folder else None)
         CURRENT = ex.root
         return {"project": str(folder), "extractor": str(ex.root), "papers": len(ex.papers()),
@@ -254,7 +258,7 @@ def reader_brief(key: str, part: int = 1) -> dict:
                     "task": pk.meta.get("extend_task", ""),
                     "rows_in_file": len(pk.output.read_text(encoding="utf-8").splitlines())}
                    if adding else {}),
-                "working_note": pj.WORKING_NOTE}
+                "working_note": pk.working_note}
     return _call(run)
 
 

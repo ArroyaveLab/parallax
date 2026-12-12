@@ -319,6 +319,14 @@ settled item is always allowed.
   can write at once. A reader cannot empty its own file with a replace or rewrite misprints already compared.
 - Readers and scouts are told never to fill or change a field only to pass the check.
 
+## Open models as readers (in testing)
+
+`parallax.local_reader` lets an open vision model (Qwen3.8-27B, Gemma 4 31B) served by vLLM read a paper in place of
+a reader agent: the program keeps the pages, rows, checker and fixes, and the model reads one page image at a time.
+It reads with the short ORCHID-entries prompt (`--profile orchid_entries`: only values with an ORCHID property code,
+and the calorimetric values ORCHID has no code for). Setup on the Grace cluster, the first scores and the LoRA
+fine-tuning are in [local/README.md](local/README.md). No fine-tuned adapter is released yet.
+
 ## Contents
 
 | Path | What is in it |
@@ -327,6 +335,8 @@ settled item is always allowed.
 | `src/parallax/config.py` | the settings file: where projects live, names of projects and extractor folders |
 | `src/parallax/project.py` | projects, extractor folders, PDFs in place, sealed packets and keys, the loop |
 | `src/parallax/profiles/` | the bundled prompt, oxide thermochemistry and Fe-Mn-Ga (rules 1 to 214) |
+| `src/parallax/profiles/orchid_entries/` | the short ORCHID-entries prompt, for an ORCHID pass |
+| `src/parallax/local_reader.py`, `local/` | open models as readers, on a cluster, and their fine-tuning |
 | `src/parallax/compare.py` | pairs the two readings by page and printed number |
 | `src/parallax/rows.py` | the row checker; it also runs on its own as `check_rows.py`, so it imports nothing from parallax |
 | `src/parallax/orchid_export.py` | settled rows to ORCHID type B records, with the gaps listed |

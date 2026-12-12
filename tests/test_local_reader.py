@@ -1,0 +1,332 @@
+"""The local reader against a stand-in model server: cut-off answers, a refused row, a restart."""
+import json
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+import pytest
+from test_mcp import QUOTE, SECOND, row
+
+from parallax import local_reader as lr
+from parallax import project as pj
+
+
+def second(quote=SECOND):
+    return row(0, value="101.7", quote=quote, unc="", uncertainty_printed="", topic="heat_capacity",
+               unit="J/(mol K)", phases=["LuPO4"], system="Lu-O-P")
+
+
+@pytest.fixture
+def server():
+    """Answers in the order given; keeps every request it got."""
+    state = {"replies": [], "requests": []}
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            state["requests"].append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+            text, reason = state["replies"].pop(0)
+            if isinstance(text, int):  # a refusal: (status, body)
+                body = reason.encode()
+                self.send_response(text)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            body = json.dumps({"choices": [{"message": {"content": text}, "finish_reason": reason}],
+                               "usage": {"prompt_tokens": 100, "completion_tokens": 10}}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *a):
+            pass
+
+    httpd = HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    state["url"] = f"http://127.0.0.1:{httpd.server_port}/v1"
+    yield state
+    httpd.shutdown()
+
+
+def job(project, tmp_path, reader="A"):
+    return lr.make_job(pj.Extraction(project), "T001", reader, tmp_path / f"job_{reader}")
+
+
+def test_job_reads_its_own_pdf_copy(project, tmp_path):
+    folder = job(project, tmp_path)
+    pk = lr.open_job(folder)
+    assert pk.pdf == folder / "papers" / "Test_2001_Planted.pdf" and pk.pdf.exists()
+    assert "Copy exactly" in (folder / "PROMPT.md").read_text(encoding="utf-8")
+    assert QUOTE in " ".join(pj.page_text(pk, 1).split())
+    with pytest.raises(pj.ProjectError, match="not empty"):
+        lr.make_job(pj.Extraction(project), "T001", "A", folder)
+
+
+def test_cut_off_answer_refused_row_and_restart(project, tmp_path, server):
+    folder = job(project, tmp_path)
+    wrong = second(quote="a sentence the page does not print")
+    server["replies"] = [
+        # cut off in the middle of the second row: the first is kept, the half line dropped
+        (json.dumps(row(0)) + "\n" + json.dumps(wrong)[:40], "length"),
+        (json.dumps(wrong) + "\nEND OF PAGE\n", "stop"),
+        # the checker refuses row 2 (its quote is not on the page); the fix round gets the right one
+        (json.dumps({**second(), "row": 2}) + "\nEND OF PAGE", "stop"),
+    ]
+    out = lr.read_job(folder, lr.Model(server["url"], "stand-in"), complete=False, by_column=False)
+    assert out["rows"] == 2 and out["errors"] == 0 and out["pages_not_closed"] == [], out
+    assert out["usage"] == {"calls": 3, "prompt_tokens": 300, "completion_tokens": 30}
+
+    pk = lr.open_job(folder)
+    rows = pj._jsonl(pk.output)
+    assert [r["row"] for r in rows] == [1, 2] and rows[1]["quote"] == SECOND
+    assert pj.viewed_pages(pk) == {1}
+
+    first, cont, fix = server["requests"]
+    assert first["messages"][0]["role"] == "system" and "Copy exactly" in first["messages"][0]["content"]
+    assert first["messages"][1]["content"][1]["image_url"]["url"].startswith("data:image/png;base64,")
+    # the continuation shows the model only its whole lines
+    assert cont["messages"][2]["content"] == json.dumps(row(0)) + "\n"
+    assert "line 2:" in fix["messages"][-1]["content"]
+
+    # a second run finds the page done and asks the model nothing
+    again = lr.read_job(folder, lr.Model(server["url"], "stand-in"), complete=False, by_column=False)
+    assert again["rows"] == 2 and len(server["requests"]) == 3
+    with pytest.raises(pj.ProjectError, match="one reading is one model"):
+        lr.read_job(folder, lr.Model(server["url"], "another"), complete=False, by_column=False)
+
+
+def test_row_left_wrong_is_counted_not_hidden(project, tmp_path, server):
+    folder = job(project, tmp_path)
+    wrong = second(quote="a sentence the page does not print")
+    server["replies"] = [(json.dumps(wrong) + "\nnot a row\nEND OF PAGE", "stop"),
+                         ("END OF PAGE", "stop")]  # the model offers no correction
+    out = lr.read_job(folder, lr.Model(server["url"], "stand-in"), complete=False, by_column=False)
+    assert out["rows"] == 1 and out["errors"] == 1 and out["not_json_lines"] == 1
+    log = json.loads((folder / "local_reader.json").read_text(encoding="utf-8"))
+    assert log["pages"]["1"]["errors_left"] == 1 and log["pages"]["1"]["not_json"] == ["not a row"]
+
+
+def test_scout_job_gets_the_scout_prompt(project, tmp_path):
+    folder = job(project, tmp_path, "S")
+    assert (folder / "PROMPT.md").read_bytes() == (pj.SCOUT_PROFILE / "PROMPT.md").read_bytes()
+    assert lr.open_job(folder).meta["reader"] == "S"
+
+
+def test_check_pass_adds_skipped_rows_once(project, tmp_path, server):
+    """The check pass writes a row the first answer left out, and a row already written is not written twice."""
+    folder = job(project, tmp_path)
+    first = row(0)
+    server["replies"] = [(json.dumps(first) + "\nEND OF PAGE", "stop"),
+                         (json.dumps(first) + "\n" + json.dumps(second()) + "\nEND OF PAGE", "stop")]
+    out = lr.read_job(folder, lr.Model(server["url"], "stand-in"), fix_rounds=0, by_column=False)
+    rows = pj._jsonl(lr.open_job(folder).output)
+    assert [r["value"] for r in rows] == [first["value"], "101.7"]
+    assert "rows you wrote" in server["requests"][1]["messages"][-1]["content"]
+    log = json.loads((folder / "local_reader.json").read_text(encoding="utf-8"))
+    assert log["pages"]["1"]["added_on_check"] == 1 and out["rows"] == 2
+
+
+def test_tables_are_read_column_by_column(project, tmp_path, server, monkeypatch):
+    """A table's rows come from one request per kept column, added to what the free pass wrote without copies."""
+    folder = job(project, tmp_path)
+    text = pj.page_text
+    monkeypatch.setattr(lr.pj, "page_text", lambda pk, page: text(pk, page) + "\nTable 1. Cp of LuPO4\nTable 2.")
+    in_table, outside = row(0, location="p.1, Table 1, line 1"), second()
+    listing = '{"table": "Table 1", "lines": 1, "keep": ["Cp"]}\n{"table": "Table 2", "lines": 3, "keep": []}\nEND OF PAGE'
+    server["replies"] = [(json.dumps(in_table) + "\n" + json.dumps(outside) + "\nEND OF PAGE", "stop"),
+                         (listing, "stop"),
+                         (json.dumps(in_table) + "\nEND OF PAGE", "stop"),
+                         (json.dumps(outside) + "\nEND OF PAGE", "stop")]
+    lr.read_job(folder, lr.Model(server["url"], "stand-in"), fix_rounds=0, complete=False)
+    rows = pj._jsonl(lr.open_job(folder).output)
+    assert sorted(r["location"] for r in rows) == sorted([in_table["location"], outside["location"]])
+    assert 'column "Cp" of Table 1' in server["requests"][2]["messages"][-1]["content"]
+    # Table 2 keeps no column, so it is not asked for; the last request is the running text of the page.
+    assert len(server["requests"]) == 4
+    assert "only the running text" in server["requests"][3]["messages"][-1]["content"]
+
+
+def test_table_label_does_not_take_a_longer_label():
+    assert lr._in_table({"location": "p.4, Table I, row 2"}, "Table I")
+    assert not lr._in_table({"location": "p.5, Table II, row 2"}, "Table I")
+    assert lr._in_table({"location": "p.3, Table 1."}, "Table 1")
+    assert not lr._in_table({"location": "p.3, Table 1.2"}, "Table 1")
+    assert not lr._in_table({"location": "p.3, Table 10, line 2"}, "Table 1")
+
+
+def test_local_rules_join_the_system_prompt(project, tmp_path, server):
+    folder = job(project, tmp_path)
+    (folder / "LOCAL_RULES.md").write_text("L1. A planted rule.", encoding="utf-8")
+    server["replies"] = [("END OF PAGE", "stop")]
+    lr.read_job(folder, lr.Model(server["url"], "stand-in"), complete=False, by_column=False)
+    assert "L1. A planted rule." in server["requests"][0]["messages"][0]["content"]
+
+
+def test_figure_values_come_from_digitise(project, tmp_path, server):
+    """The model names a figure, gives ticks and markers in 0 to 1000 of the crop, and labels each series; the value
+    is the digitised one, with its calibration on the row."""
+    folder = job(project, tmp_path)
+    record = {"figure_to_read": "Fig. 1", "page": 1, "shows": "Cp against T", "data": "measured", "markers": 2,
+              "difficulty": "easy", "why": "clear", "box": [100, 100, 900, 600]}
+    axes = {"figure": "Fig. 1", "x_axis": [[0, 0], [1000, 10]], "y_axis": [[1000, 0], [0, 100]], "log_x": False,
+            "log_y": False, "points": [{"series": "this work", "at": [500, 250]}, {"series": "this work", "at": [250, 500]}]}
+    label = {k: v for k, v in second().items() if k not in ("value", "value_printed", "location", "row")}
+    label.update(series="this work", value_axis="y", other_axis="T / K")
+    server["replies"] = [(json.dumps(record) + "\nEND OF PAGE", "stop"),
+                         ("```json\n" + json.dumps(axes) + "\n```", "stop"),
+                         (json.dumps(label) + "\nEND OF PAGE", "stop")]
+    lr.read_job(folder, lr.Model(server["url"], "stand-in"), fix_rounds=0, complete=False, by_column=False)
+    rows = pj._jsonl(lr.open_job(folder).output)
+    assert [round(float(r["value"]), 1) for r in rows] == [75.0, 50.0]
+    assert rows[0]["figure"]["calibration"]["axis"] == "y" and rows[0]["figure"]["at"].startswith("T / K = 5")
+    assert rows[0]["location"] == "p.1, Fig. 1, this work, marker 1" and rows[0]["value_printed"] == ""
+    assert server["requests"][1]["messages"][0]["content"] == lr.FIGURE_SYSTEM
+    # vLLM is started with one image per request; a second one is refused with 400.
+    for req in server["requests"]:
+        parts = [c for m in req["messages"] if isinstance(m["content"], list) for c in m["content"]]
+        assert sum(c.get("type") == "image_url" for c in parts) <= 1
+    log = json.loads((folder / "local_reader.json").read_text(encoding="utf-8"))
+    assert log["pages"]["1"]["figures_read"] == {"Fig. 1": "2 values from 1 series"}
+
+
+def test_hard_figure_is_left_flagged_by_default(project, tmp_path, server):
+    folder = job(project, tmp_path)
+    record = {"figure_to_read": "Fig. 1", "page": 1, "data": "measured", "difficulty": "hard", "box": [0, 0, 500, 500]}
+    server["replies"] = [(json.dumps(record) + "\nEND OF PAGE", "stop")]
+    lr.read_job(folder, lr.Model(server["url"], "stand-in"), fix_rounds=0, complete=False, by_column=False)
+    assert len(server["requests"]) == 1
+    flagged = [json.loads(x) for x in (folder / "figures_to_read.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert flagged[0]["figure_to_read"] == "Fig. 1" and not flagged[0].get("read_here")
+
+
+def test_page_note_is_kept_apart_from_rows(project, tmp_path, server):
+    """A page note says what was left out and why; it is never a row, and the last note of a page stands."""
+    folder = job(project, tmp_path)
+    first = {"page_note": 1, "rows_written": 1, "left_out": [{"part": "text", "kind": "method", "holds": "DSC"}]}
+    fuller = {"page_note": 1, "rows_written": 1, "left_out": [{"part": "text", "kind": "method", "holds": "DSC"},
+                                                              {"part": "Table 1", "kind": "samples", "holds": "masses"}]}
+    server["replies"] = [(json.dumps(second()) + "\n" + json.dumps(first) + "\nEND OF PAGE", "stop"),
+                         (json.dumps(fuller) + "\nEND OF PAGE", "stop")]
+    lr.read_job(folder, lr.Model(server["url"], "stand-in"), fix_rounds=0, by_column=False)
+    rows = pj._jsonl(lr.open_job(folder).output)
+    assert [r["value"] for r in rows] == ["101.7"]
+    notes = [json.loads(x) for x in (folder / "page_notes.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert len(notes) == 1 and len(notes[0]["left_out"]) == 2 and notes[0]["page_seen"] == 1
+    # The header "(location | quantity | value)" and the one row: a listed note would add a third line.
+    assert server["requests"][1]["messages"][-1]["content"].count(" | ") == 4
+
+
+def test_numbers_keep_their_digits():
+    rows, bad, ended = lr.parse_reply('{"quantity": "p", "value": 4.10, "uncertainty": 0.050}\nEND OF PAGE')
+    assert rows[0]["value"] == "4.10" and rows[0]["uncertainty"] == "0.050" and ended and not bad
+
+
+def test_room_left_from_the_servers_refusal():
+    # vLLM 0.35's wording, renderers/params.py; it refuses only a prompt that alone exceeds the context.
+    said = ("This model's maximum context length is 40960 tokens. However, your prompt contains 41200 input tokens, "
+            "which exceeds this limit even without any output tokens. Please reduce the length of the input prompt.")
+    assert lr._room_left(said) < 0
+    assert lr._room_left("Bad Request: unknown field") is None
+
+
+def test_a_rewritten_row_is_kept_once():
+    a = {"location": "p.4, Table I, line 1, column P_LaO", "quantity": "p(LaO)", "value": "4.844"}
+    b = {"location": "p.4, Table I, line 2, column P_LaO", "quantity": "p(LaO)", "value": "4.844"}  # another line
+    c = {"location": "p.4, Table I, line 1 (2234 K), column P_LaO", "quantity": "partial pressure of LaO", "value": "4.844"}
+    d = {"location": "p.4, Table II, line 1, column P_NdO", "quantity": "p(NdO)", "value": "4.844"}
+    kept, dropped = lr._drop_repeats([a, dict(a), b, c, d])
+    assert kept == [a, b, d] and dropped == [a, c]
+    text = {"location": "p.2, Results", "quantity": "dH", "value": "5"}
+    assert lr._drop_repeats([text, {**text, "quantity": "dS"}])[0] == [text, {**text, "quantity": "dS"}]
+
+
+def test_same_digits_in_two_columns_of_a_line_are_two_entries():
+    a = {"location": "p.6, Table II, row CuCr2O4, column dHmix cubic-cubic", "quantity": "HM_MIX", "value": "0"}
+    b = {"location": "p.6, Table II, row CuCr2O4, column dHmix cubic-tetragonal", "quantity": "HM_MIX", "value": "0"}
+    c = {"location": "p.6, Table II, line CuCr2O4, column dHmix cubic-cubic", "quantity": "mixing", "value": "0"}
+    assert lr._drop_repeats([a, b, c]) == ([a, b], [c])
+
+
+def test_only_tables_printed_on_the_page_are_read():
+    listed = [{"table": "Table I", "lines": 16, "keep": ["p"]}, {"table": "Table II", "lines": 19, "keep": ["p"]}]
+    page = "TABLE II\nVAPOR PRESSURES OVER Nd2O3\nTemp., K ..."
+    assert lr._on_page(listed, page) == [listed[1]]
+    assert lr._on_page(listed, "Results and discussion, as in Table 1.2 of ref. 4") == []
+    # A page that refers to both tables in its text; neither is printed there.
+    assert lr._on_page(listed, "a\nratio of 0.058 are shown in Table I for lan-\nthanum oxide and in Table II for") == []
+    assert lr._on_page(listed, "   ") == listed
+
+
+def test_every_column_is_named_with_its_code(server):
+    listing = json.dumps({"table": "Table I", "lines": 16, "columns": [
+        {"heading": "Temp., K", "code": "state"}, {"heading": "P_LaO, atm x 10^6", "code": "VAPOR_PRESSURE"},
+        {"heading": "Rate, g cm-2 s-1", "code": "not_kept"}, {"heading": "-R ln K", "code": "gibbs_energy"},
+        {"heading": "dH, kcal/mol", "code": "NONE"}]})
+    server["replies"] = [(listing + "\nEND OF PAGE", "stop")]
+    got = lr._tables(lr.Model(server["url"], "stand-in"), [{"role": "user", "content": "page"}])
+    # NONE is the protocol's code for a kept value without an ORCHID code, so that column is read.
+    assert got[0]["keep"] == ["P_LaO, atm x 10^6", "-R ln K", "dH, kcal/mol"]
+    assert [c["heading"] for c in got[0]["not_kept"]] == ["Temp., K", "Rate, g cm-2 s-1"]
+
+
+def test_a_minus_heading_gets_the_sign_rules_quoted(project, tmp_path, server, monkeypatch):
+    folder = job(project, tmp_path)
+    (folder / "LOCAL_RULES.md").write_text("# Rules\n\n9. **Sign.** heading text nine.\n\n38. **Minus.** value is -76.607.\n\n"
+                                           "40. **Other.** not this one.\n", encoding="utf-8")
+    server["replies"] = [("END OF PAGE", "stop"), ("END OF PAGE", "stop")]
+    tables = [{"table": "Table I", "lines": 2, "keep": ["-R ln K", "P_LaO"]}]
+    lr._read_tables(lr.Model(server["url"], "stand-in"), [{"role": "user", "content": "page"}], tables, 3, folder)
+    first, second = (r["messages"][-1]["content"] for r in server["requests"])
+    assert "38. **Minus.** value is -76.607." in first and "9. **Sign.** heading text nine." in first
+    assert "40. **Other.**" not in first and "38. **Minus.**" not in second
+
+
+def test_a_control_character_copied_from_the_text_layer_is_kept():
+    rows, bad, _ = lr.parse_reply('{"quote": "is \x0248.89 6 1.25 kJ/mol", "value": "-48.89"}\nEND OF PAGE')
+    assert not bad and rows[0]["quote"] == "is \x0248.89 6 1.25 kJ/mol"
+
+
+def test_minus_heading_with_an_em_dash():
+    assert lr.MINUS_HEADING.match("\u2014 R In K_eq") and lr.MINUS_HEADING.match("- R ln K")
+    assert not lr.MINUS_HEADING.match("P_NdO, atm")
+
+
+def test_a_row_from_another_page_is_moved_aside(project, tmp_path, server, monkeypatch):
+    """A row whose digits are not on its page but on another page moves to off_page.jsonl; one whose digits are on
+    no page stays, since a text layer can lose digits the image shows."""
+    folder = job(project, tmp_path)
+    monkeypatch.setattr(lr, "_other_pages_text", lambda pdf, page: "p.2: The heat of reaction is 77.7 kcal/mol.")
+    stray, lost = row(0, value="77.7", unc=""), row(0, value="88.8", unc="")
+    stray["value_printed"], lost["value_printed"] = "77.7", "88.8"
+    server["replies"] = [("\n".join(json.dumps(r) for r in (second(), stray, lost)) + "\nEND OF PAGE", "stop")]
+    lr.read_job(folder, lr.Model(server["url"], "stand-in"), fix_rounds=0, complete=False, by_column=False)
+    kept = [r["value"] for r in pj._jsonl(lr.open_job(folder).output)]
+    moved = [json.loads(x) for x in (folder / "off_page.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert kept == ["101.7", "88.8"] and [r["value"] for r in moved] == ["77.7"]
+    log = json.loads((folder / "local_reader.json").read_text(encoding="utf-8"))
+    assert log["pages"]["1"]["off_page"] == 1
+
+
+def test_job_with_a_shipped_profile_and_rules(project, tmp_path):
+    rules = tmp_path / "rules.md"
+    rules.write_text("9. A planted rule.", encoding="utf-8")
+    folder = lr.make_job(pj.Extraction(project), "T001", "A", tmp_path / "job", "orchid_entries", rules)
+    assert (folder / "PROMPT.md").read_text(encoding="utf-8") == \
+        (pj.PROFILES / "orchid_entries" / "PROMPT.md").read_text(encoding="utf-8")
+    assert (folder / "LOCAL_RULES.md").read_text(encoding="utf-8") == "9. A planted rule."
+    with pytest.raises(pj.ProjectError, match="no profile"):
+        lr.make_job(pj.Extraction(project), "T001", "A", tmp_path / "job2", "no_such_profile")
+
+
+def test_a_refused_request_costs_its_step_not_the_paper(project, tmp_path, server):
+    """The server refuses the completeness pass for a reason other than length: the rows of the first pass stay, the
+    reason is logged with the page, and the reading goes on."""
+    folder = job(project, tmp_path)
+    server["replies"] = [(json.dumps(second()) + "\nEND OF PAGE", "stop"),
+                         (400, '{"error": {"message": "At most 1 image(s) may be provided in one prompt."}}')]
+    lr.read_job(folder, lr.Model(server["url"], "stand-in"), fix_rounds=0, by_column=False)
+    assert [r["value"] for r in pj._jsonl(lr.open_job(folder).output)] == ["101.7"]
+    log = json.loads((folder / "local_reader.json").read_text(encoding="utf-8"))
+    assert "At most 1 image" in log["pages"]["1"]["refused"][0]

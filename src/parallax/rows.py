@@ -50,8 +50,10 @@ STATE_KEYS = ("temperature_printed", "pressure_printed", "composition", "phase_c
 # other axis it was read, how, and the reading uncertainty in the row's unit. A digitised reading also keeps the
 # axis calibration and the pixel, so the value can be redone.
 FIGURE_HOW = ("digitised", "by eye")
-# "other" is a point the paper gives no origin for (no legend, no reference); its note says so.
-FIGURE_TYPES = ("measured", "cited", "other")
+# "other" is a point the paper gives no origin for (no legend, no reference); its note says so. "calculated" is a
+# marker the paper plots from its own calculation (first-principles points, a fitted exchange constant per sample);
+# a calculated curve is still not read. Before this, such markers went in as measured.
+FIGURE_TYPES = ("measured", "calculated", "cited", "other")
 # "Fe-0.95 at. pct Mn", "28.4 %at. Mn": a sample composition written where its phase belongs.
 COMPOSITION_LABEL = re.compile(r"(?i)\d\s*(?:%|at\.?\s*(?:pct|%)|wt\.?|mol\.?\s*%|pct)|^\s*[A-Z][a-z]?\s*-\s*\d")
 TRANSITION_CODES = ("TRANSITION_TEMPERATURE", "INVARIANT_TEMPERATURE")
@@ -80,6 +82,18 @@ LABEL_CELL = re.compile(r";\s*(?:Δ|d|D)H[^;]*$")
 MAX_PIECES, MIN_PIECE, MIN_LAST, MAX_SPAN = 6, 8, 4, 4000
 
 
+# A prompt may narrow what a reading holds. The mark sits in the prompt's first lines, so the copy a packet keeps
+# says which protocol its reading follows, whatever the project's prompt becomes later.
+SCOPE_MARK = re.compile(r"<!--\s*parallax scope:\s*([a-z_]+)\s*-->")
+ORCHID_ENTRIES = "orchid_entries"
+# Calorimetric values an assessment needs that ORCHID has no code for: solution, drop solution, reaction and
+# combustion enthalpies, formation from compounds. In the short protocol they carry property_code NONE. So do an
+# entropy increment S(T) - S(Tref) and a mean specific heat over a range: coded SM or CPM they would enter ORCHID as
+# wrong absolute values, and dropping them loses energetic data. And a reaction Gibbs energy other than formation,
+# or an equilibrium constant (topic gibbs_energy).
+UNCODED_ENTRY_TOPICS = ("solution_enthalpy", "enthalpy_of_formation", "entropy", "heat_capacity", "gibbs_energy")
+INCREMENT_TOPICS = ("entropy", "heat_capacity")
+PRINTED_ON = re.compile(r"\s*\(p\.\s*(\d+)\)\s*$")
 # The order of work (Michael, 2026-12-07): 1 what an assessment needs, settled before anything else; 2 material
 # properties that cross-check thermodynamic results; 3 adjacent information, still read, sorted last.
 ASSESSMENT_TOPICS = ("phase_formation", "phase_boundary", "miscibility_gap", "transformation", "ordering", "melting",
@@ -91,6 +105,39 @@ CROSS_CHECK_CODES = ("LATTICE_A", "LATTICE_B", "LATTICE_C", "LATTICE_ALPHA", "LA
 # Inside the cross-check topics these are adjacent information, not a check on a thermodynamic result.
 ADJACENT_WORDS = re.compile(r"(?i)hardness|grain|toughness|strength|porosity|particle size|crystallite")
 SETTINGS_TYPES = ("sample", "method_detail")
+
+
+def prompt_scope(text):
+    m = SCOPE_MARK.search(text[:400])
+    return m.group(1) if m else None
+
+
+def scope_problems(r, scope):
+    """What keeps a row out of a narrowed reading. The short protocol holds what an assessment needs: values with
+    an ORCHID code, and the calorimetric values ORCHID has no code for (code NONE with one of a few topics)."""
+    if scope != ORCHID_ENTRIES:
+        return []
+    code = r.get("property_code")
+    if code in (None, ""):
+        return ["this protocol holds assessment values only: give the row its ORCHID property_code, or NONE for a "
+                "solution, drop solution, reaction or combustion enthalpy, a formation value from compounds, or a "
+                "reaction Gibbs energy or equilibrium constant; delete the row if the value is neither"]
+    if code == "NONE" and (r.get("topic") not in UNCODED_ENTRY_TOPICS or r.get("value_type") in SETTINGS_TYPES):
+        return ["property_code NONE is only for a calorimetric value ORCHID has no code for (topic solution_enthalpy "
+                "or enthalpy_of_formation, a reaction Gibbs energy or equilibrium constant with topic gibbs_energy, "
+                "or an entropy increment or mean specific heat with topic entropy or heat_capacity; never a sample or "
+                "method_detail row); delete the row if the value is not one (what an entry needs from it goes in "
+                "that entry's method, conditions, state or uncertainty)"]
+    if code == "NONE" and r.get("topic") in INCREMENT_TOPICS:
+        st = r.get("state")
+        tp = str(st.get("temperature_printed") or "").strip() if isinstance(st, dict) else ""
+        # A value cited from another article may truly come without its range; this paper's own may not.
+        if not tp or (tp.lower() == "not printed" and r.get("value_type") != "cited"):
+            return ["an entropy, increment, mean specific heat or heat-capacity parameter with property_code NONE "
+                    "carries its temperature range in state.temperature_printed, reference temperature included, as "
+                    "printed (e.g. '1200 to 2500 K'); a range printed on another page names it at the end "
+                    "('1.2 to 4.5 K (p.2)')"]
+    return []
 
 
 def priority(r):
@@ -279,10 +326,13 @@ def figure_problems(r):
     if f.get("how") not in FIGURE_HOW:
         out.append(f"figure.how is one of {', '.join(FIGURE_HOW)}")
     if r.get("value_type") not in FIGURE_TYPES:
-        out.append("a figure is read for measured data (this work), cited data (another work, named in source) or "
-                   "other (origin not given by the paper, said in note); a calculated curve is not read")
+        out.append("a figure is read for measured data (this work), calculated markers (this work's calculation, "
+                   "named in method), cited data (another work, named in source) or other (origin not given by the "
+                   "paper, said in note); a calculated curve is not read")
     elif r.get("value_type") == "other" and not str(r.get("note", "")).strip():
         out.append("a figure point of value_type other says in note why its origin is not given")
+    elif r.get("value_type") == "calculated" and not str(r.get("method", "")).strip():
+        out.append("a calculated figure point names the calculation in method (DFT code and functional, model, fit)")
     value = str(r.get("value", "")).replace("\u2212", "-")
     try:
         v = float(value)
@@ -338,11 +388,22 @@ def state_problems(r, paper, pg, q):
             continue
         if not isinstance(v, str) or not v.strip():
             out.append(f"state.{k} is the text as printed, or 'not printed'")
-        elif v.strip().lower() != "not printed" and len(page) >= 200:
-            flat = page.replace(" ", "")
-            for n in numbers(v):
-                if n not in q and n not in page and n not in flat:
-                    out.append(f"state.{k} number {n} is neither in the quote nor printed on p.{pg}")
+        elif v.strip().lower() != "not printed":
+            # A state printed on another page than the value names that page at its end: "1.2 to 4.5 K (p.2)".
+            at = PRINTED_ON.search(v)
+            wp, wpage = pg, page
+            if at:
+                wp = int(at.group(1))
+                wpage = (DECIMAL_COLON.sub(r"\1.\2", squash(paper["pages"][wp - 1]))
+                         if 1 <= wp <= len(paper["pages"]) else "")
+                if not wpage:
+                    out.append(f"state.{k} names p.{wp}, which the paper does not have")
+                v = v[:at.start()]
+            if len(wpage) >= 200:
+                flat = wpage.replace(" ", "")
+                for n in numbers(v):
+                    if (wp != pg or n not in q) and n not in wpage and n not in flat:
+                        out.append(f"state.{k} number {n} is neither in the quote nor printed on p.{wp}")
     if "composition" in st and st["composition"] is not None:
         out += _composition_problems(st["composition"], "state.composition")
     for i, pc in enumerate(st.get("phase_compositions") or []):
@@ -550,16 +611,23 @@ def row_places(rows):
                     for r in rows if isinstance(r, dict))
 
 
-def coverage(rows, paper, base):
-    """Tables, figures and result pages that no row points at."""
+def places_without_rows(rows, paper):
+    """The tables and figures the paper prints that no row points at, as (word, pattern, number)."""
     text = paper["raw"]
     caption = lambda word: {m.group(1).upper() for m in re.finditer(rf"\b{word}\s*\.?\s+([0-9]{{1,2}}|[IVX]{{1,5}})\b", text)}
     loc = " ".join(f"{r.get('location', '')} {r.get('quantity', '')}" for r in rows)
-    out = []
-    for word, pat in (("table", TABLE_WORD), ("figure", FIGURE_WORD)):
-        for n in sorted(caption(pat), key=lambda s: (len(s), s)):
-            if not points_at(pat, n, loc):
-                out.append(f"no row points at {word} {n}")
+    return [(word, pat, n) for word, pat in (("table", TABLE_WORD), ("figure", FIGURE_WORD))
+            for n in sorted(caption(pat), key=lambda s: (len(s), s)) if not points_at(pat, n, loc)]
+
+
+def coverage(rows, paper, base, scope=None):
+    """Tables, figures and result pages that no row points at."""
+    if scope == ORCHID_ENTRIES:
+        # Most tables, figures and numbers of a paper are outside this protocol, so a place without rows is no slip
+        # by itself. The reader accounts for each one in the finishing note instead (project.finish).
+        return [f"WARN  {base}: no entry from {word} {n}; name it in the finishing note with what it holds"
+                for word, _, n in places_without_rows(rows, paper)]
+    out = [f"no row points at {word} {n}" for word, _, n in places_without_rows(rows, paper)]
     seen = {page_of(r.get("location")) for r in rows}
     forced = sorted({page_of(r.get("location")) for r in rows if r.get("quote_unusable")} - {None})
     forced = [i for i in forced if 1 <= i <= len(paper["pages"]) and len(paper["pages"][i - 1]) >= 1500]
@@ -656,6 +724,13 @@ def main(argv=None, folder=None, papers=None):
         if not misprints.exists():
             sys.exit(f"{misprints} does not exist")
         del args[i:i + 2]
+    scope = None
+    if "--scope" in args:
+        i = args.index("--scope")
+        if i + 1 >= len(args):
+            sys.exit("--scope needs a protocol name, e.g. --scope orchid_entries")
+        scope = args[i + 1]
+        del args[i:i + 2]
     base = folder
     recs = {r["file"][:-4]: r for r in csv.DictReader(open(folder / "paper_list.csv", encoding="utf-8-sig", newline=""))}
     whole = not argv
@@ -691,6 +766,7 @@ def main(argv=None, folder=None, papers=None):
                 CACHE[pdf] = load(pdf)
             paper = CACHE[pdf]
             problems, tier = row_problems(r, rec, paper, carried)
+            problems += scope_problems(r, scope)
             tiers[tier] = tiers.get(tier, 0) + 1
             if path.name != f"{rec['ledger_id']}_{r['paper']}.jsonl":
                 problems.append(f"file should be named {rec['ledger_id']}_{r['paper']}.jsonl")
@@ -703,7 +779,7 @@ def main(argv=None, folder=None, papers=None):
                 bad += 1
                 print(f"ERROR {path.name}:{n} " + "; ".join(problems))
         if rows:
-            warns += coverage(rows, paper, path.name)
+            warns += coverage(rows, paper, path.name, scope)
             warns += flat_exponents(rows, path.name)
             warns += phase_warnings(rows, paper, path.name)
             warns += unviewed_pages(rows, path.name)
