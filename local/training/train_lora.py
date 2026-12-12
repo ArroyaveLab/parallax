@@ -38,12 +38,8 @@ def encode(proc, ex: dict, data: Path, system_page: str, max_len: int):
     prompt = [{"role": "system", "content": [{"type": "text", "text": system}]},
               {"role": "user", "content": [{"type": "image"}, {"type": "text", "text": ex["user"]}]}]
     full = prompt + [{"role": "assistant", "content": [{"type": "text", "text": ex["assistant"]}]}]
-    # Thinking off, as the reader serves the model. Passed directly: a chat_template_kwargs dict is ignored here.
-    kw = {"enable_thinking": False} if "qwen" in proc.__class__.__name__.lower() else {}
-    text_p = proc.apply_chat_template(prompt, add_generation_prompt=True, tokenize=False, **kw)
-    text_f = proc.apply_chat_template(full, tokenize=False, **kw)
-    if kw and not text_p.endswith("<think>\n\n</think>\n\n"):
-        raise ValueError("the prompt does not close the thinking block; thinking is not off")
+    text_p = proc.apply_chat_template(prompt, add_generation_prompt=True, tokenize=False)
+    text_f = proc.apply_chat_template(full, tokenize=False)
     # The answer follows the prompt exactly as the server builds it. Gemma's template opens an empty thinking block in
     # the generation prompt but leaves it out of a finished turn, so the full chat is the prompt, the answer and the
     # template's own end of turn, taken from the finished rendering.
@@ -100,6 +96,11 @@ def main() -> None:
                     help="weights per GPU, e.g. 0:12GiB,1:20GiB; the first GPU also holds the embeddings and the "
                          "vision tower, so a smaller share there leaves room for activations")
     a = ap.parse_args()
+    # The guard is a single file with no parallax imports, loaded by path since the container lacks parallax.
+    spec = importlib.util.spec_from_file_location("prohibited", Path(__file__).resolve().parents[2] / "src/parallax/prohibited.py")
+    guard = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(guard)
+    guard.check(str(a.model))
     a.out.mkdir(parents=True, exist_ok=True)
     log = (a.out / "train_log.jsonl").open("a", encoding="utf-8")
 

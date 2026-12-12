@@ -41,6 +41,15 @@ def split_of(ledger_id: str) -> str:
     return "val" if int(hashlib.sha256(ledger_id.encode()).hexdigest(), 16) % 10 == 0 else "train"
 
 
+def half_of(ledger_id: str) -> str:
+    """A or B, fixed per paper. The adapters of the two readers train on separate halves, so they do not learn the
+    same papers' mistakes; validation papers serve both."""
+    return "AB"[int(hashlib.sha256(("half " + ledger_id).encode()).hexdigest(), 16) % 2]
+
+
+HALF = None  # set by --half
+
+
 def load(path: Path) -> list[dict]:
     return [json.loads(x) for x in path.read_text(encoding="utf-8").splitlines() if x.strip()]
 
@@ -137,6 +146,9 @@ def build(out: Path, max_rows: int, max_empty: int = 3) -> dict:
                 counts["paper_not_found"] += 1
                 continue
             split = split_of(lid)
+            if HALF and split == "train" and half_of(lid) != HALF:
+                counts["other_half"] += 1
+                continue
             pdf = ex.pdf_path(rec)
             with pymupdf.open(pdf) as doc:
                 n_pages = doc.page_count
@@ -226,7 +238,11 @@ if __name__ == "__main__":
     ap.add_argument("--figures-from", required=True, type=Path, help="extractor folder used for figure views")
     ap.add_argument("--settled", type=Path, help="folder of *_settled.jsonl for --figures-from")
     ap.add_argument("--max-rows", type=int, default=30)
+    ap.add_argument("--half", choices=["A", "B"], help="only the training papers of one reader's half")
+    ap.add_argument("--hold-out", help="comma-separated paper ids never used (default: the oxide test papers)")
     a = ap.parse_args()
-    HEC, OXIDE = a.pages_from, a.figures_from
+    HEC, OXIDE, HALF = a.pages_from, a.figures_from, a.half
+    if a.hold_out:
+        TEST_PAPERS = {x.strip() for x in a.hold_out.split(",") if x.strip()}
     STATION = a.settled or a.figures_from / "output"
     print(json.dumps(build(a.out, a.max_rows), indent=1))

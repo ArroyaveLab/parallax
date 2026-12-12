@@ -10,17 +10,17 @@
 #SBATCH --output=%x.%j.log
 # Sizing trial: a few LoRA steps in 4 bit across both A100s, logging time and memory per example, then the adapter
 # served by vLLM with one request, to show the trained file loads where the reader will use it.
-# MODEL=Qwen3.8-27B TAG=qwen (default) or MODEL=gemma-4-31B-it TAG=gemma. DATA is the folder build_training.py wrote
-# (default $SCRATCH/reader_work/train_data); STEPS the number of steps (10). The adapter goes to $SCRATCH/adapters.
+# MODEL=gemma-4-31B-it (default), TAG=gemma for reader A's adapter or gemma_b for reader B's, each trained on its
+# own half (build_training.py --half A or --half B). DATA is the folder build_training.py wrote (default
+# $SCRATCH/reader_work/train_data); STEPS the number of steps (10). The adapter goes to $SCRATCH/adapters.
 set -u
-MODEL=${MODEL:-Qwen3.8-27B}; TAG=${TAG:-qwen}
-case $TAG in
-  qwen)  SERVE=(--reasoning-parser qwen3 --default-chat-template-kwargs '{"enable_thinking": false}'); UTIL=0.90
-         TRAIN=(--max-len 16384) ;;
+MODEL=${MODEL:-gemma-4-31B-it}; TAG=${TAG:-gemma}
+case ${TAG%%_*} in
   # Gemma ran out of memory on the first GPU at about 12k tokens with the default split (trial 20923194).
   gemma) SERVE=(--reasoning-parser gemma4); UTIL=0.95; TRAIN=(--max-len 12000 --max-memory 0:9GiB,1:20GiB) ;;
 esac
 PARALLAX=${PARALLAX:-$SCRATCH/parallax}; DATA=${DATA:-$SCRATCH/reader_work/train_data}
+PYTHONPATH=$PARALLAX/src $SCRATCH/envs/reader/bin/python -m parallax.prohibited $SCRATCH/models/$MODEL || exit 1
 cd $SCRATCH/reader_work
 SIF=${SIF:-$SCRATCH/containers/vllm-0.35.0.sif}
 OUT=$SCRATCH/adapters/$TAG-trial-$SLURM_JOB_ID

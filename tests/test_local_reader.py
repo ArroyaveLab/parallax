@@ -330,3 +330,64 @@ def test_a_refused_request_costs_its_step_not_the_paper(project, tmp_path, serve
     assert [r["value"] for r in pj._jsonl(lr.open_job(folder).output)] == ["101.7"]
     log = json.loads((folder / "local_reader.json").read_text(encoding="utf-8"))
     assert "At most 1 image" in log["pages"]["1"]["refused"][0]
+
+
+def test_reader_b_reads_tables_first_at_another_zoom_with_a_seed(project, tmp_path, server, monkeypatch):
+    """A reader B job is read as variant B: the table listing comes first, then the columns, then the free pass;
+    the page is sent at zoom 2.5 and every request carries a temperature and a fixed seed."""
+    folder = job(project, tmp_path, reader="B")
+    text = pj.page_text
+    monkeypatch.setattr(lr.pj, "page_text", lambda pk, page: text(pk, page) + "\nTable 1. Cp of LuPO4")
+    in_table, outside = row(0, location="p.1, Table 1, line 1"), second()
+    listing = '{"table": "Table 1", "lines": 1, "keep": ["Cp"]}\nEND OF PAGE'
+    server["replies"] = [(listing, "stop"),
+                         (json.dumps(in_table) + "\nEND OF PAGE", "stop"),
+                         (json.dumps(in_table) + "\n" + json.dumps(outside) + "\nEND OF PAGE", "stop"),
+                         ("END OF PAGE", "stop")]
+    lr.read_job(folder, lr.Model(server["url"], "stand-in"), fix_rounds=0, complete=False)
+    rows = pj._jsonl(lr.open_job(folder).output)
+    assert sorted(r["location"] for r in rows) == sorted([in_table["location"], outside["location"]])
+    assert 'column "Cp" of Table 1' in server["requests"][1]["messages"][-1]["content"]
+    assert all(r["temperature"] == 0.3 and r["seed"] == 7 for r in server["requests"])
+    log = json.loads((folder / "local_reader.json").read_text(encoding="utf-8"))
+    assert log["variant"] == "B"
+    assert json.loads((folder / "views.jsonl").read_text(encoding="utf-8").splitlines()[0])["zoom"] == 2.5
+    with pytest.raises(pj.ProjectError, match="one reading is one variant"):
+        lr.read_job(folder, lr.Model(server["url"], "stand-in"), variant="A")
+
+
+def test_reader_a_is_greedy_and_sends_no_seed(project, tmp_path, server):
+    folder = job(project, tmp_path)
+    server["replies"] = [("END OF PAGE", "stop")]
+    lr.read_job(folder, lr.Model(server["url"], "stand-in"), fix_rounds=0, complete=False, by_column=False)
+    assert server["requests"][0]["temperature"] == 0.0 and "seed" not in server["requests"][0]
+
+
+@pytest.mark.parametrize("name", ["Qwen3.8-27B", "deepseek-ai/DeepSeek-V4", "zai-org/GLM-4.6V", "moonshotai/Kimi-VL",
+                                  "OpenGVLab/InternVL3-38B", "baidu/ERNIE-4.5-VL", "PaddlePaddle/PaddleOCR-VL"])
+def test_a_model_from_a_listed_developer_is_refused(name):
+    with pytest.raises(pj.ProjectError, match="prohibited technologies list"):
+        lr.Model("http://localhost:1/v1", name)
+
+
+@pytest.mark.parametrize("name", ["gemma-4-31B-it", "google/gemma-3-27b-it", "mistralai/Mistral-Small-3.2-24B-Instruct-2506",
+                                  "meta-llama/Llama-4-Scout-17B-16E-Instruct", "stand-in"])
+def test_a_model_from_elsewhere_is_allowed(name):
+    lr.Model("http://localhost:1/v1", name)
+
+
+def test_a_fine_tune_of_a_listed_model_is_refused_by_its_folder(tmp_path):
+    from parallax import prohibited
+    tuned = tmp_path / "Molmo-8B"
+    tuned.mkdir()
+    (tuned / "config.json").write_text('{"text_config": {"model_type": "qwen3"}}', encoding="utf-8")
+    with pytest.raises(prohibited.ProhibitedModel, match="Alibaba"):
+        prohibited.check(str(tuned))
+    clean = tmp_path / "gemma-4-31B-it"
+    clean.mkdir()
+    (clean / "config.json").write_text('{"model_type": "gemma4"}', encoding="utf-8")
+    # A card that compares itself with Qwen in its tables is not a model built on Qwen.
+    (clean / "README.md").write_text("---\nlicense: apache-2.0\nbase_model: google/gemma-4-31B\n---\n| Qwen3 | 71.2 |\n",
+                                     encoding="utf-8")
+    prohibited.check(str(clean))
+    assert prohibited.main([str(tuned)]) == 1 and prohibited.main([str(clean)]) == 0

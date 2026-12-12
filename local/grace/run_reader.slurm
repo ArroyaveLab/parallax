@@ -10,7 +10,10 @@
 #SBATCH --output=%x.%j.log
 #
 # sbatch run_reader.slurm <model folder> <tag> <paper ids...>
-# e.g.   sbatch run_reader.slurm Qwen3.8-27B qwen O101 O109
+# e.g.   sbatch run_reader.slurm gemma-4-31B-it gemma O101 O109      (reader A jobs, jobs/O101_gemma)
+#        sbatch run_reader.slurm gemma-4-31B-it gemma_b O101 O109    (reader B jobs, jobs/O101_gemma_b)
+# A reader B job is read as variant B (another zoom, tables first, sampled with a fixed seed); see VARIANTS in
+# local_reader.py. The two readers of a paper are two job folders made with --reader A and --reader B.
 # Serves one model with vLLM on both A100s, reads the job folders $WORK/jobs/<paper>_<tag> one after another with the
 # parallax code of this checkout, then stops the server. WORK defaults to $SCRATCH/reader_work and PARALLAX to
 # $PARALLAX. Compute nodes have no internet, so nothing is fetched.
@@ -29,18 +32,17 @@ VLLM=(singularity exec --nv --cleanenv --home $SCRATCH/vhome --bind $SCRATCH
       $SIF vllm)
 PARALLAX=${PARALLAX:-$SCRATCH/parallax}; WORK=${WORK:-$SCRATCH/reader_work}
 cd $WORK; export PYTHONPATH=$PARALLAX/src
+# Models on the Texas prohibited technologies list, or built on one, are not served on A&M machines.
+$READER -m parallax.prohibited $SCRATCH/models/$MODEL_DIR || exit 1
+[ -z "${ADAPTER:-}" ] || $READER -m parallax.prohibited $ADAPTER || exit 1
 mkdir -p results
 nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv
 
 PORT=$((20000 + SLURM_JOB_ID % 10000))
-# Thinking off for both: reading a page is transcription, and hidden reasoning would eat the answer budget.
-# The reasoning parser keeps any think tags out of the answer text.
+# Thinking off: reading a page is transcription, and hidden reasoning would eat the answer budget. The reasoning
+# parser keeps any think tags out of the answer text.
 RARGS=()
-case $TAG in
-  # The whole paper's text as background led Qwen to write other pages' values on the page it was reading (v5 tables
-  # on p.2-3, v9 text values on p.3), so it reads the page alone, as Gemma does.
-  qwen)  EXTRA=(--reasoning-parser qwen3 --default-chat-template-kwargs '{"enable_thinking": false}'); LEN=65536
-         RARGS=(--no-whole-text) ;;
+case ${TAG%%_*} in
   # Gemma 4 31B left 3.3 GiB of cache at 0.90 (25k tokens); 0.95 adds ~4 GiB. Page requests on O101 ran to ~30k.
   # Its 40,960 tokens do not hold the whole paper's text plus the rules and a long page; it reads the page alone.
   gemma) EXTRA=(--reasoning-parser gemma4); LEN=40960; UTIL=0.95; RARGS=(--no-whole-text) ;;

@@ -1,6 +1,6 @@
 """Score readings of one paper against its settled rows, inside the ORCHID-entries scope.
 
-    python score.py O109 --settled <folder of the paper's settled and Sonnet readings> --job jobs/O109_qwen
+    python score.py O109 --settled <folder of the paper's settled and Sonnet readings> --job jobs/O109_gemma --job jobs/O109_gemma_b
 
 The settled file and the Sonnet readings come from the station's originals_second_reading folder. Those rows predate
 property codes, so the scope is cut by topic and value type (IN_SCOPE_TOPICS); rows the local readers wrote carry codes

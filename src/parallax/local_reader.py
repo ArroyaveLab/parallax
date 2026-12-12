@@ -34,6 +34,7 @@ from pathlib import Path
 import pymupdf
 
 from . import figures as fg
+from . import prohibited
 from . import project as pj
 
 END = "END OF PAGE"
@@ -114,14 +115,23 @@ class Model:
     max_tokens: int = 8000
     temperature: float = 0.0
     timeout: int = 1800
+    seed: int | None = None
     usage: dict = field(default_factory=lambda: {"calls": 0, "prompt_tokens": 0, "completion_tokens": 0})
+
+    def __post_init__(self):
+        try:
+            prohibited.check(self.name)
+        except prohibited.ProhibitedModel as e:
+            raise pj.ProjectError(str(e)) from None
 
     def ask(self, messages: list[dict], max_tokens: int | None = None) -> tuple[str, bool]:
         """The reply and whether it was cut off at max_tokens. When the conversation leaves less room than max_tokens,
         the answer gets the room there is; with almost none left the reply is empty and counts as cut off."""
         limit = max_tokens or self.max_tokens
-        body = json.dumps({"model": self.name, "messages": messages, "max_tokens": limit,
-                           "temperature": self.temperature}).encode()
+        req_body = {"model": self.name, "messages": messages, "max_tokens": limit, "temperature": self.temperature}
+        if self.seed is not None:
+            req_body["seed"] = self.seed
+        body = json.dumps(req_body).encode()
         headers = {"Content-Type": "application/json"}
         if key := os.environ.get("PARALLAX_MODEL_KEY"):
             headers["Authorization"] = f"Bearer {key}"
@@ -618,15 +628,33 @@ def _move_off_page(pk: pj.Packet, first_line: int, page: int) -> int:
     return len(moved)
 
 
-def read_job(folder: Path, model: Model, zoom: float = 2.0, fix_rounds: int = 2, max_parts: int = 30,
+# Two readings by the same model are made to differ: reader B sees the page at another zoom, reads the tables
+# before the free pass, and samples (with a fixed seed, so a reading can be repeated). Independent errors come mostly
+# from training the two readers' adapters on separate halves of the papers (local/training/build_training.py --half).
+VARIANTS = {"A": {"zoom": 2.0, "tables_first": False, "temperature": 0.0, "seed": None},
+            "B": {"zoom": 2.5, "tables_first": True, "temperature": 0.3, "seed": 7}}
+
+
+def read_job(folder: Path, model: Model, zoom: float | None = None, fix_rounds: int = 2, max_parts: int = 30,
              whole_text: bool = True, complete: bool = True, by_column: bool = True,
-             read_figures: str = "easy") -> dict:
-    """Read every page of a job that has not been read yet. Safe to run again after a job was cut off."""
+             read_figures: str = "easy", variant: str | None = None) -> dict:
+    """Read every page of a job that has not been read yet. Safe to run again after a job was cut off. The variant
+    follows the job's reader (B for reader B, A otherwise) unless given."""
     pk = open_job(folder)
+    variant = variant or ("B" if pk.meta.get("reader") == "B" else "A")
+    if variant not in VARIANTS:
+        raise pj.ProjectError(f"variant is one of {', '.join(VARIANTS)}")
+    how = VARIANTS[variant]
+    zoom = zoom or how["zoom"]
+    if model.temperature == 0.0 and model.seed is None:
+        model.temperature, model.seed = how["temperature"], how["seed"]
     log_path = pk.folder / "local_reader.json"
-    log = json.loads(log_path.read_text(encoding="utf-8")) if log_path.exists() else {"model": model.name, "pages": {}}
+    log = json.loads(log_path.read_text(encoding="utf-8")) if log_path.exists() else \
+        {"model": model.name, "variant": variant, "pages": {}}
     if log["model"] != model.name:
         raise pj.ProjectError(f"this job was started with {log['model']}; one reading is one model")
+    if log.setdefault("variant", "A") != variant:
+        raise pj.ProjectError(f"this job was started as variant {log['variant']}; one reading is one variant")
     with pymupdf.open(pk.pdf) as doc:
         pages = doc.page_count
     system = {"role": "system", "content": _system(pk, pages, whole_text)}
@@ -646,12 +674,19 @@ def read_job(folder: Path, model: Model, zoom: float = 2.0, fix_rounds: int = 2,
                 refused.append(str(e))
                 return default
 
-        got, bad, closed = attempt(lambda: _read_page(model, base, max_parts), ([], [], False))
-        tables = _on_page(attempt(lambda: _tables(model, base), []), pj.page_text(pk, page)) if by_column else []
+        if how["tables_first"]:
+            tables = _on_page(attempt(lambda: _tables(model, base), []), pj.page_text(pk, page)) if by_column else []
+            got = attempt(lambda: _read_tables(model, base, tables, max_parts, pk.folder), []) if tables else []
+            free, bad, closed = attempt(lambda: _read_page(model, base, max_parts), ([], [], False))
+            got += _new_values(got, free) if tables else free
+        else:
+            got, bad, closed = attempt(lambda: _read_page(model, base, max_parts), ([], [], False))
+            tables = _on_page(attempt(lambda: _tables(model, base), []), pj.page_text(pk, page)) if by_column else []
+            if tables:
+                # Both passes count: the model's list of columns can be wrong, so the column pass only adds what the
+                # free pass did not write. A value printed twice in a table stays twice.
+                got += _new_values(got, attempt(lambda: _read_tables(model, base, tables, max_parts, pk.folder), []))
         if tables:
-            # Both passes count: the model's list of columns can be wrong, so the column pass only adds what the free
-            # pass did not write. A value printed twice in a table stays twice.
-            got += _new_values(got, attempt(lambda: _read_tables(model, base, tables, max_parts, pk.folder), []))
             got += _new_values(got, attempt(lambda: _read_text(model, base, max_parts), []))
         extra = attempt(lambda: _complete_page(model, base, [r for r in got if not _is_figure(r)
                                                              and not _is_page_note(r)], max_parts),
@@ -732,7 +767,8 @@ def main(argv: list[str] | None = None) -> int:
     read.add_argument("--url", required=True, help="e.g. http://localhost:8000/v1")
     read.add_argument("--model", required=True)
     read.add_argument("--max-tokens", type=int, default=8000)
-    read.add_argument("--zoom", type=float, default=2.0)
+    read.add_argument("--zoom", type=float, help="page image zoom (default by variant: A 2.0, B 2.5)")
+    read.add_argument("--variant", choices=sorted(VARIANTS), help="default: B for a reader B job, A otherwise")
     read.add_argument("--fix-rounds", type=int, default=2)
     read.add_argument("--no-whole-text", action="store_true",
                       help="leave the whole paper's text layer out of the system prompt, for a model with a short context")
@@ -744,7 +780,7 @@ def main(argv: list[str] | None = None) -> int:
             print(make_job(pj.Extraction(args.project), args.paper, args.reader, args.to, args.profile, args.rules))
         else:
             out = read_job(args.folder, Model(args.url, args.model, args.max_tokens), args.zoom, args.fix_rounds,
-                           whole_text=not args.no_whole_text, read_figures=args.read_figures)
+                           whole_text=not args.no_whole_text, read_figures=args.read_figures, variant=args.variant)
             print(json.dumps(out, indent=1))
     except pj.ProjectError as e:
         print(f"error: {e}", file=sys.stderr)

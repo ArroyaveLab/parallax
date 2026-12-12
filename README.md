@@ -350,11 +350,12 @@ protocol.
 
 ## Open models as readers (in testing)
 
-`parallax.local_reader` lets an open vision model (Qwen3.8-27B, Gemma 4 31B) served by vLLM read a paper in place of
-a reader agent: the program keeps the pages, rows, checker and fixes, and the model reads one page image at a time.
+`parallax.local_reader` lets an open vision model (Gemma 4 31B, two readings made to differ) served by vLLM read a
+paper in place of a reader agent: the program keeps the pages, rows, checker and fixes, and the model reads one page image at a time.
 It reads with the short ORCHID-entries prompt (`--profile orchid_entries`: only values with an ORCHID property code,
 and the calorimetric values ORCHID has no code for). Setup on the Grace cluster, the first scores and the LoRA
-fine-tuning are in [local/README.md](local/README.md). No fine-tuned adapter is released yet.
+fine-tuning are in [local/README.md](local/README.md). No fine-tuned adapter is released yet. `parallax.prohibited` refuses models from
+developers on the Texas prohibited technologies list (Qwen, DeepSeek, GLM, Kimi and others) and models built on them.
 
 ## Contents
 
@@ -366,6 +367,7 @@ fine-tuning are in [local/README.md](local/README.md). No fine-tuned adapter is 
 | `src/parallax/profiles/` | the bundled prompt, oxide thermochemistry and Fe-Mn-Ga (rules 1 to 214) |
 | `src/parallax/profiles/orchid_entries/` | the short ORCHID-entries prompt, for an ORCHID pass |
 | `src/parallax/local_reader.py`, `local/` | open models as readers, on a cluster, and their fine-tuning |
+| `src/parallax/prohibited.py` | refuses models from developers on the Texas prohibited technologies list |
 | `src/parallax/compare.py` | pairs the two readings by page and printed number |
 | `src/parallax/rows.py` | the row checker; it also runs on its own as `check_rows.py`, so it imports nothing from parallax |
 | `src/parallax/orchid_export.py` | settled rows to ORCHID type B records, with the gaps listed |
