@@ -27,7 +27,8 @@ your key opens one packet: this paper, its prompt and your own rows.
    leave it as it is and finish as partial, naming the row and the check in the note.
 5. Call `reader_finish` with status done. The note gives the reason for each WARN left.
 
-There is no volume limit. A value is a value: every printed number gets its row, in every table however long (every
+When your brief's working note narrows what to write (the short ORCHID-entries prompt), write only what it asks for;
+the rest of this paragraph holds inside that scope. There is no volume limit. A value is a value: every printed number gets its row, in every table however long (every
 drop, every run, every column). The size of a table or the effort left is never a reason to stop or to finish as
 partial; write a long table in batches of about 50 rows and go on to its last line, then to the next page. Partial is
 only for a reading the system cuts off, and the comparison refuses it. Before finishing, count the data cells of each

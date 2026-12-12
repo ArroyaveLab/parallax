@@ -130,9 +130,10 @@ def new_project(name: str, location: str | None = None, first_extractor: str = "
     user for the location (suggest Downloads) and the project's name first. prompt_file: a prompt to start from
     (default: the bundled oxide thermochemistry prompt). profile: a bundled prompt by name instead of a file:
     "oxide_thermochemistry", the full protocol (every printed value), or "orchid_entries", the short protocol (only
-    values with an ORCHID property code, nothing read off figures; cheaper, for when the ORCHID entries are all that
-    is needed). from_folder: an existing extraction folder (paper_list.csv and papers/) whose PDFs are entered where
-    they sit. The new extractor folder becomes the current one."""
+    values with an ORCHID property code and the calorimetric values ORCHID has no code for; a value is read off a
+    figure only when it is printed nowhere else; cheaper, for when the ORCHID entries are all that is needed).
+    from_folder: an existing extraction folder (paper_list.csv and papers/) whose PDFs are entered where they sit.
+    The new extractor folder becomes the current one."""
     def run():
         global CURRENT
         loc = config.set_location(Path(location)) if location else config.require_location()

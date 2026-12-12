@@ -7,6 +7,10 @@ disagree on the page image. parallax keeps the readers apart, compares their rea
 every disagreement in a ledger until it is concluded. The settled disagreements become new prompt rules, so the next
 paper's readers disagree less.
 
+When only what an assessment needs is wanted, a project can instead use the short ORCHID-entries prompt: the readers
+write only values with an ORCHID property code and the calorimetric values ORCHID has no code for
+(see [ORCHID entries only](#orchid-entries-only-the-short-protocol)).
+
 A third reader, the scout, reads the same paper without the prompt's categories and lists every property of a material
 printed with a value, so values nobody asked for are not lost. Each of its candidates is linked to a pair row or left
 for a person to decide; nothing is dropped without that decision, and a relevant one becomes a prompt rule
@@ -18,7 +22,8 @@ gets measured.
 It grew out of the extraction of measured values from original papers on oxide thermochemistry for ORCHID, the open
 CALPHAD database project at Texas A&M University (2026), where the rules were written for thermodynamic values.
 Most of them hold for any printed number (copy exactly, read from the page image, keep a value with its uncertainty, a
-range is one row), and the prompt will be split into a general reading core and a short domain profile.
+range is one row). A second, short profile (ORCHID entries) is bundled beside the full one; a general reading core
+for other domains is still to come.
 
 ## How it works
 
@@ -319,6 +324,30 @@ settled item is always allowed.
   can write at once. A reader cannot empty its own file with a replace or rewrite misprints already compared.
 - Readers and scouts are told never to fill or change a field only to pass the check.
 
+## ORCHID entries only (the short protocol)
+
+The full protocol writes every printed value. When only what an assessment needs is wanted, a project can use the
+short ORCHID-entries prompt instead, with the usual reader agents:
+
+```
+python -m parallax setup --name <name> --profile orchid_entries      or new_project(name, profile="orchid_entries")
+```
+
+The readers then write only values with an ORCHID property code, and the calorimetric values ORCHID has no code for,
+with code `NONE`: solution and drop-solution enthalpies, reaction enthalpies and the lines of a thermochemical cycle,
+formation values from oxides or other compounds, combustion enthalpies, reaction Gibbs energies and equilibrium
+constants, entropy increments and mean specific heats. A value shown only in a figure is read off the figure; a
+value also printed in the text or a table is not read again from the figure. The prompt's first line,
+`<!-- parallax scope: orchid_entries -->`, sets the scope for every packet made from it:
+
+- the checker refuses a row without a code, and `NONE` on anything that is not one of those calorimetric values;
+- a table or figure with no row is no error, but the reader names each one in its finishing note with what it holds;
+- the brief carries its own working note, which replaces "every printed value" for this scope.
+
+Coded rows were 12 to 39% of the settled rows of the full passes we ran, so a short pass costs much less. The full
+pass can still follow later on the same papers. Compare, settle, file and the refining loop work as in the full
+protocol.
+
 ## Open models as readers (in testing)
 
 `parallax.local_reader` lets an open vision model (Qwen3.8-27B, Gemma 4 31B) served by vLLM read a paper in place of
@@ -351,6 +380,10 @@ fine-tuning are in [local/README.md](local/README.md). No fine-tuned adapter is 
 
 ## Status
 
+On main since 0.6.2, not yet a release: the short ORCHID-entries protocol (a bundled profile chosen when the
+project is made, with a checker scope that refuses rows outside it) and open vision models as readers (in testing,
+no fine-tuned adapter released). 300 tests pass; 5 more need a checkout of orchid-data and are skipped without it.
+
 Version 0.6.2 (2026-12) settles the values an assessment needs first (priority passes). Version 0.6.1 answers the notes of a one-paper ORCHID test: evidence classes, registry paper labels, exported phase compositions, misprints shown to the reviewer and a reviewer agent. Version 0.6.0 comes from the Fe-Mn-Ga rounds: rules 192 to 214, figure points of unstated origin, a
 locked ledger for many agents at once, and reopened readings told what to read. Version 0.5.0 reads figures and checks the phases of a state: values read off a figure with a pixel grid
 and their calibration, phase labels mapped to ORCHID's phase registry, and warnings for a composition, a single
@@ -360,13 +393,13 @@ candidates now link to the pair's rows (none did before), a value printed as a w
 partial reading is refused by `compare` and reopened until it is done, a resumed reading is told which pages already
 have rows, and the checker names a page whose table was skipped. Version 0.3.0 added the ORCHID thermodynamic state to every row and the export to ORCHID records. Version 0.2.0 added the scout. Version 0.1.0 was used for ten rounds of the ORCHID originals extraction: 35
 papers read by two independent readers through parallax-mcp, every disagreement settled on the page image, the prompt
-refined from 112 to 182 rules along the way. The scout and the state rules (183 to 191) were first run on three papers for 0.4.0. 243 tests (three of them need a checkout of orchid-data), with planted faults for the checker, the figure readings, the fingerprint check, the packing block, the comparison
+refined from 112 to 182 rules along the way. The scout and the state rules (183 to 191) were first run on three papers for 0.4.0. The tests carry planted faults for the checker, the figure readings, the fingerprint check, the packing block, the comparison
 lock on reopening and the renumbering of fixed rows.
 
 Next:
-1. Split the prompt into a general reading core and domain profiles (oxide thermochemistry first). The rules were
-   written for thermodynamic values, but most hold for any printed value.
-2. Independence measures: reader variants (another model, page order, image first) and planted pages with known
+1. Split the full prompt into a general reading core and domain profiles. The short ORCHID-entries profile exists;
+   the rules of the full one were written for thermodynamic values, but most hold for any printed value.
+2. Independence measures: reader variants (another model, now in testing as open-model readers; page order, image first) and planted pages with known
    answers, to catch two readers agreeing on the same wrong value.
 
 ## Citation and license

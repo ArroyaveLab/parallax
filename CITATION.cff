@@ -28,7 +28,8 @@ abstract: >-
   property of a material printed with a value without the prompt's categories; a person decides each candidate. Every
   row carries the thermodynamic state the page prints, and settled rows export to ORCHID contribution records.
   Points of a figure are read with a pixel grid and kept with their calibration, and the phases of a state are
-  mapped to the model phases of ORCHID's phase registry.
+  mapped to the model phases of ORCHID's phase registry. A short protocol reads only the values with an ORCHID
+  property code and the calorimetric values ORCHID has no code for.
 keywords:
   - data extraction
   - scientific literature
