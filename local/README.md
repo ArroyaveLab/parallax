@@ -92,3 +92,24 @@ again. A page example is 10,000 to 12,500 tokens, a few over 16,000; Qwen trains
 Any machine with two GPUs of 40 GB or more (or one of 80 GB) runs the same: `vllm serve` with the arguments in
 `run_reader.slurm` (one image per request, thinking off), then `python -m parallax.local_reader read <job> --url
 http://localhost:<port>/v1 --model <name>`.
+
+## Working on it
+
+Changes come back as a pull request against `main`, with the scores before and after in its description. To keep
+the work comparable from one change to the next:
+
+1. **Hold out papers first.** Choose the papers to test on before tuning anything, list them in the pull request,
+   and never tune the prompt or train on them. Tune on two or three others.
+2. **Score every change** with `scoring/score.py` against settled readings, then read every miss and every extra on
+   the page image before counting it. A key cut by checker or topic is coarser than the page, so some "misses" are
+   values the prompt rightly leaves out, and some "extras" are right.
+3. **Project rules stay word for word.** The rules file is copied from a project's refining loop and is not
+   paraphrased; what may change is the program's own instructions (`LOCAL_NOTE` and the requests in
+   `local_reader.py`) and its steps.
+4. **A value is written as printed.** A model that corrects a misprint, copies a neighbouring line or writes a row
+   the table does not have has made an error, whatever the true value is. Figure values come from parallax's
+   digitising of the pixels the model gives, never from the model's own numbers.
+5. **Tune the prompt first, then the model.** An adapter learns the exact requests it was trained on, so it is
+   trained again after the prompt changes. Adapters are not committed: give their training data, steps, base
+   revision and where the adapter is kept in the pull request.
+6. **Tests.** `pytest` passes, and each bug fixed gets a test that fails on the code before the fix.

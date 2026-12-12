@@ -26,3 +26,6 @@ _work/
 Thumbs.db
 desktop.ini
 .DS_Store
+
+# scorer output
+local/scoring/scores/

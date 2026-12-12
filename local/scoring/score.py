@@ -35,6 +35,8 @@ PAGE = re.compile(r"p\.?\s*(\d+)")
 
 
 def load(path: Path) -> list[dict]:
+    if not path.exists():
+        return []
     return [json.loads(x) for x in path.read_text(encoding="utf-8").splitlines() if x.strip()]
 
 
@@ -119,7 +121,8 @@ def main() -> int:
     ap.add_argument("paper")
     ap.add_argument("--job", action="append", default=[], type=Path, help="a local-reader job folder (repeat)")
     ap.add_argument("--settled", required=True, type=Path,
-                    help="folder with <paper>_settled.jsonl and the Sonnet readings <paper>_readerA.jsonl, <paper>_readerB.jsonl")
+                    help="folder with <paper>_settled.jsonl and, if there are, the Sonnet readings <paper>_readerA.jsonl, "
+                         "<paper>_readerB.jsonl")
     args = ap.parse_args()
     global STATION
     STATION = args.settled
@@ -136,13 +139,19 @@ def main() -> int:
         if added.exists():
             # Values the settled file lacks that are in scope now (reaction Gibbs energies and equilibrium constants), read off the page.
             key += json.loads(added.read_text(encoding="utf-8"))
+    elif any(r.get("property_code") for r in settled):
+        # Settled rows that carry ORCHID codes (the Fe-Mn-Ga full pass): the key is what the ORCHID-entries checker
+        # accepts. Coarser than a hand-marked scope, so read the differences on the page before counting them.
+        key = [r for r in settled if not scope_problems(r, "orchid_entries") and not from_figure(r)]
+        key_figures = []
     else:
         key = [r for r in settled if old_in_scope(r) and not from_figure(r)]
         key_figures = []
     readers = {}
     for name in ("readerA", "readerB"):
         rows = load(STATION / f"{p}_{name}.jsonl")
-        readers[f"sonnet_{name[-1]}"] = [r for r in rows if not from_figure(r)]
+        if rows:  # the Sonnet readings are optional
+            readers[f"sonnet_{name[-1]}"] = [r for r in rows if not from_figure(r)]
     out_of_scope, detail_flags = {}, {}
     for job in args.job:
         files = list((job / "output").glob("*.jsonl"))
