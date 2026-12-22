@@ -116,6 +116,8 @@ class Model:
     temperature: float = 0.0
     timeout: int = 1800
     seed: int | None = None
+    # Passed to the model's chat template with every request (Inkling's reasoning effort, for one).
+    template_kwargs: dict | None = None
     usage: dict = field(default_factory=lambda: {"calls": 0, "prompt_tokens": 0, "completion_tokens": 0})
 
     def __post_init__(self):
@@ -131,6 +133,8 @@ class Model:
         req_body = {"model": self.name, "messages": messages, "max_tokens": limit, "temperature": self.temperature}
         if self.seed is not None:
             req_body["seed"] = self.seed
+        if self.template_kwargs:
+            req_body["chat_template_kwargs"] = self.template_kwargs
         body = json.dumps(req_body).encode()
         headers = {"Content-Type": "application/json"}
         if key := os.environ.get("PARALLAX_MODEL_KEY"):
@@ -969,6 +973,8 @@ def main(argv: list[str] | None = None) -> int:
                       help="leave the whole paper's text layer out of the system prompt, for a model with a short context")
     read.add_argument("--read-figures", choices=["none", "easy", "all"], default="easy",
                       help="which named figures the model reads itself (the rest stay flagged for a reader agent)")
+    read.add_argument("--chat-template-kwargs", type=json.loads, default=None,
+                      help='JSON passed to the chat template with every request, e.g. \'{"reasoning_effort": "medium"}\'')
     read.add_argument("--text-every-page", action="store_true",
                       help="ask for the running text on its own on every page, not only on pages with a table")
     read.add_argument("--figures-from-captions", action="store_true",
@@ -980,7 +986,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.cmd == "job":
             print(make_job(pj.Extraction(args.project), args.paper, args.reader, args.to, args.profile, args.rules))
         else:
-            out = read_job(args.folder, Model(args.url, args.model, args.max_tokens), args.zoom, args.fix_rounds,
+            model = Model(args.url, args.model, args.max_tokens, template_kwargs=args.chat_template_kwargs)
+            out = read_job(args.folder, model, args.zoom, args.fix_rounds,
                            whole_text=not args.no_whole_text, read_figures=args.read_figures, variant=args.variant,
                            text_every_page=args.text_every_page, figures_from_captions=args.figures_from_captions,
                            split_panels=args.split_panels)

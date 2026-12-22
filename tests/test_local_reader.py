@@ -545,3 +545,16 @@ def test_a_figure_of_panels_is_read_one_panel_at_a_time(project, tmp_path, serve
     views = [json.loads(x) for x in (folder / "views.jsonl").read_text(encoding="utf-8").splitlines()]
     clips = [v.get("clip") for v in views if v.get("clip")]
     assert len(clips) == 3 and clips[1][2] < clips[2][2]
+
+
+def test_chat_template_settings_go_with_every_request(project, tmp_path, server):
+    """vLLM 0.35 has no server-wide default for them, so the reasoning effort travels with each request."""
+    folder = job(project, tmp_path)
+    server["replies"] = [("END OF PAGE", "stop")]
+    model = lr.Model(server["url"], "stand-in", template_kwargs={"reasoning_effort": "medium"})
+    lr.read_job(folder, model, fix_rounds=0, complete=False, by_column=False)
+    assert server["requests"][0]["chat_template_kwargs"] == {"reasoning_effort": "medium"}
+    plain = lr.Model(server["url"], "stand-in")
+    server["replies"] = [("x", "stop")]
+    plain.ask([{"role": "user", "content": "hi"}])
+    assert "chat_template_kwargs" not in server["requests"][1]
