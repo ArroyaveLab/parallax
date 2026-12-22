@@ -33,6 +33,8 @@ scorer used in the tests.
 | `training/build_training.py`, `training/train_lora.py` | training examples from settled readings, and the 4-bit LoRA training |
 | `rules/oxide_rules_verbatim.md` | 70 rules of the oxide project, word for word, that the local readers get with the ORCHID-entries prompt |
 | `scoring/score.py` | a reading of one paper against its settled rows: found, missed, wrong sign, extra |
+| `rules/gemma_rules.md`, `rules/inkling_rules.md`, `rules/inkling_scout_rules.md` | the rules Gemma and Inkling get on top of the protocol (readers A and B, and Inkling's scout) |
+| `sol/run_readers.slurm` | reads papers with Gemma or Inkling on ASU Sol, three readings per paper, one GPU each |
 
 ## Status (2026-12-12)
 
@@ -50,6 +52,52 @@ server's reason is logged with the page. The base model did not read the one fig
 markers). No fine-tuned adapter exists yet: the training was run only as a sizing trial (about 70 s per page example
 on two A100s, in 4 bit). When an adapter is trained it is served with `ADAPTER=<folder>` (below), nothing else
 changes.
+
+## Gemma and Inkling on ASU Sol (2026-12-22)
+
+Two open models were tested as the ORCHID pass's readers on 38 papers of a review of surface energetics in oxides,
+sulfides and selenides, each paper read three times (reader A, reader B and the scout), one reading per 80 GB A100 on
+ASU's Sol cluster (`sol/run_readers.slurm`). The key is the Sonnet pass of the same papers: two readers, a scout and a
+Claude reviewer, settled on the page images. The rules each model gets on top of the protocol, and the reader fixes
+below, were written from mistakes on a pilot paper and 9 of the 38; the other 29 were not looked at while tuning and
+are the test.
+
+Values from the text and tables of the 29 test papers (2,091 in the key), matched by page and number:
+
+| Model | Reader A | Reader B | A and B together | Rows outside the key, per reader |
+|---|---|---|---|---|
+| Inkling 2 Mini (Thinking Machines) | 1,957 | 2,017 | 2,044 (97.8%) | about 1,200 |
+| Gemma 4 31B (Google, 4-bit) | 1,935 | 1,930 | 1,961 (93.8%) | about 2,700 |
+
+The rows outside the key are mostly values the protocol leaves out (facet area fractions, bond lengths, IR bands,
+table labels); they cost the reviewer time, not accuracy. What both readers of a model miss is mostly side values:
+slab areas, chemical potential limits, particle sizes, values printed as ranges.
+
+Gemma copies numbers from the text layer, Inkling reads them off the page image. Two faults of the text layer cost
+Gemma most, and the reader now handles both.
+
+- A table cell that prints a second value in parentheses ("257 (20529)") gave only its first value. Columns of such
+  cells are now asked for the value in parentheses too (`_second_values`). In the test papers it came into play on one
+  table, and all 12 values it added are in the key.
+- Old math fonts (Mathematical Pi and its Universal and Advent copies) store signs as digits with no map back, so the
+  text layer shows "20.043" for -0.043 and "2876" for 28 +/- 6. Eight of the 38 papers have them. The reader now
+  tells the model on such a page what the digits stand for, and puts the sign back from the font
+  (`SYMBOL_DIGITS`, `_set_written_signs`). Checked against the 114 key values where it applies, every repair agreed.
+  Replayed on Gemma's existing readings it lifts Gemma from 91.7% to 93.3% of the values of all 38 papers and loses
+  none. The readings above were made before it, and it was built from one of the test papers (Ricca et al. 2015), so
+  it still needs a test on papers it was not built from.
+
+Settings, as tested:
+
+| | Inkling | Gemma |
+|---|---|---|
+| Model | `thinkingmachines/Inkling-2-Mini` | `google/gemma-4-31B-it-qat-w4a16-ct` |
+| vLLM | 0.35, `--reasoning-parser inkling`, `--max-model-len 65536` | 0.34, `--reasoning-parser gemma4`, `--max-model-len` 131,072 |
+| Reader | `--max-tokens 32000 --temperature 1.0`, seeds 11 (A), 7 (B), 23 (scout), reasoning effort medium with a low-effort retry | `--max-tokens 8000`, variants A and B as in `VARIANTS` |
+| Rules (`job --rules`) | `rules/inkling_rules.md`, the scout `rules/inkling_scout_rules.md` | `rules/gemma_rules.md`, the scout none |
+| Both | `--read-figures none --no-whole-text --text-every-page` (the Gemma scout without `--text-every-page`) | |
+
+Figures were not read in this test.
 
 ## Setup on Grace
 
