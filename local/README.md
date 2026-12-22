@@ -62,12 +62,12 @@ Claude reviewer, settled on the page images, plus the values the scout found and
 model gets on top of the protocol, and the reader fixes below, were written from mistakes on a pilot paper and 9 of the
 38; the other 29 were not looked at while tuning and are the test.
 
-Values from the text and tables of the 29 test papers (2,226 in the key), matched by page and number:
+Values from the text and tables of the 29 test papers (2,241 in the key), matched by page and number:
 
 | Model | Reader A | Reader B | A and B together | Rows outside the key, per reader |
 |---|---|---|---|---|
-| Inkling 2 Mini (Thinking Machines) | 2,039 | 2,091 | 2,131 (95.7%) | about 1,100 |
-| Gemma 4 31B (Google, 4-bit) | 2,051 | 2,049 | 2,081 (93.5%) | about 2,600 |
+| Inkling 2 Mini (Thinking Machines) | 2,047 | 2,101 | 2,141 (95.5%) | about 1,100 |
+| Gemma 4 31B (Google, 4-bit) | 2,060 | 2,059 | 2,091 (93.3%) | about 2,600 |
 
 The rows outside the key are mostly values the protocol leaves out (facet area fractions, bond lengths, IR bands,
 table labels); they cost the reviewer time, not accuracy. What both readers of a model miss is mostly side values:
