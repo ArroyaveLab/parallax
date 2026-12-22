@@ -176,6 +176,8 @@ def main() -> int:
         files = list((job / "output").glob("*.jsonl"))
         rows = load(files[0]) if files else []
         tag = job.name.split("_", 1)[1]
+        if tag in readers:  # two runs of one reader (s001-inkling-medium, s001-inkling-tuned): name each by its run
+            tag = f"{job.resolve().parent.parent.name}/{tag}"
         out_of_scope[tag] = sum(1 for r in rows if scope_problems(r, "orchid_entries"))
         readers[tag] = [r for r in rows if not from_figure(r)]
         flags = job / "figures_to_read.jsonl"
