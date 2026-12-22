@@ -191,6 +191,36 @@ def test_figure_values_come_from_digitise(project, tmp_path, server):
     assert log["pages"]["1"]["figures_read"] == {"Fig. 1": "2 values from 1 series"}
 
 
+def test_a_tick_given_as_a_point_is_read_on_its_axis(project, tmp_path, server):
+    """Gemma gives each tick as the whole point [x, y]; the tick's place is the part along its own axis."""
+    folder = job(project, tmp_path)
+    record = {"figure_to_read": "Fig. 1", "page": 1, "shows": "Cp against T", "data": "measured", "markers": 2,
+              "difficulty": "easy", "why": "clear", "box": [100, 100, 900, 600]}
+    axes = {"figure": "Fig. 1", "x_axis": [[[0, 1000], 0], [[1000, 1000], 10]], "y_axis": [[[0, 1000], 0], [[0, 0], 100]],
+            "log_x": False, "log_y": False,
+            "points": [{"series": "this work", "at": [500, 250]}, {"series": "this work", "at": [250, 500]}]}
+    label = {k: v for k, v in second().items() if k not in ("value", "value_printed", "location", "row")}
+    label.update(series="this work", value_axis="y", other_axis="T / K")
+    server["replies"] = [(json.dumps(record) + "\nEND OF PAGE", "stop"), (json.dumps(axes), "stop"),
+                         (json.dumps(label) + "\nEND OF PAGE", "stop")]
+    lr.read_job(folder, lr.Model(server["url"], "stand-in"), fix_rounds=0, complete=False, by_column=False)
+    rows = pj._jsonl(lr.open_job(folder).output)
+    assert [round(float(r["value"]), 1) for r in rows] == [75.0, 50.0]
+    assert not (folder / "figure_answers.jsonl").exists()
+
+
+def test_a_figure_answer_that_gives_nothing_is_kept(project, tmp_path, server):
+    folder = job(project, tmp_path)
+    record = {"figure_to_read": "Fig. 1", "page": 1, "data": "measured", "markers": 2, "difficulty": "easy",
+              "box": [100, 100, 900, 600]}
+    server["replies"] = [(json.dumps(record) + "\nEND OF PAGE", "stop"),
+                         ('{"figure": "Fig. 1", "x_axis": "left to right", "points": [{"at": [1, 2]}]}', "stop")]
+    lr.read_job(folder, lr.Model(server["url"], "stand-in"), fix_rounds=0, complete=False, by_column=False)
+    kept = [json.loads(x) for x in (folder / "figure_answers.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert kept[0]["figure"] == "Fig. 1" and kept[0]["why"].startswith("axes or markers not usable")
+    assert '"left to right"' in kept[0]["answer"]
+
+
 def test_hard_figure_is_left_flagged_by_default(project, tmp_path, server):
     folder = job(project, tmp_path)
     record = {"figure_to_read": "Fig. 1", "page": 1, "data": "measured", "difficulty": "hard", "box": [0, 0, 500, 500]}

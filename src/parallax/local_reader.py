@@ -437,6 +437,19 @@ def _figure_view(pk: pj.Packet, page: int, box: list, zoom: float) -> tuple[list
     return clip, used, png, pix.width, pix.height
 
 
+def _tick_position(p, axis: int) -> float:
+    """A tick's place along its axis. Some models give the tick as the whole point [x, y]; the axis picks the part."""
+    if isinstance(p, (list, tuple)) and len(p) == 2:
+        p = p[axis]
+    return float(p)
+
+
+def _keep_figure_answer(pk: pj.Packet, page: int, fig: str, why: str, text: str) -> None:
+    # The model's own answer, so a figure that gave no values can be diagnosed afterwards.
+    with (pk.folder / "figure_answers.jsonl").open("a", encoding="utf-8") as f:
+        f.write(json.dumps({"page": page, "figure": fig, "why": why, "answer": text[:20000]}, ensure_ascii=False) + "\n")
+
+
 def _read_figure(model: Model, page_base: list[dict], pk: pj.Packet, page: int, rec: dict,
                  zoom: float = 4.0) -> tuple[list[dict], str]:
     """Rows of one figure: the model gives ticks, markers and the labels of each series; values come from digitise."""
@@ -456,18 +469,20 @@ def _read_figure(model: Model, page_base: list[dict], pk: pj.Packet, page: int, 
                          {"role": "user", "content": [image, {"type": "text", "text": ask}]}])
     cal = _json_object(text)
     if not cal or not cal.get("points"):
+        _keep_figure_answer(pk, page, fig, "no axes or markers in the answer", text)
         return [], "no axes or markers in the answer"
     px = lambda v: v * w / 1000  # noqa: E731
     py = lambda v: v * h / 1000  # noqa: E731
     try:
-        xa = [[px(float(p)), float(v)] for p, v in cal["x_axis"]]
-        ya = [[py(float(p)), float(v)] for p, v in cal["y_axis"]]
+        xa = [[px(_tick_position(p, 0)), float(v)] for p, v in cal["x_axis"]]
+        ya = [[py(_tick_position(p, 1)), float(v)] for p, v in cal["y_axis"]]
         series = {}
         for pt in cal["points"]:
             series.setdefault(str(pt.get("series", "series")), []).append([px(float(pt["at"][0])), py(float(pt["at"][1]))])
         read = {s: fg.digitise(page, used, clip, xa, ya, pts, bool(cal.get("log_x")), bool(cal.get("log_y")),
                                figure=fig) for s, pts in series.items()}
     except (KeyError, TypeError, ValueError, IndexError) as e:
+        _keep_figure_answer(pk, page, fig, f"axes or markers not usable: {e}", text)
         return [], f"axes or markers not usable: {e}"
     # The labels of each series, asked once, in the page's own conversation so the protocol and the page are known.
     listing = "\n".join(f"- {s}: {len(v)} markers" for s, v in read.items())
