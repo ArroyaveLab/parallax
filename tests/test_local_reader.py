@@ -433,3 +433,115 @@ def test_a_fine_tune_of_a_listed_model_is_refused_by_its_folder(tmp_path):
                                      encoding="utf-8")
     prohibited.check(str(clean))
     assert prohibited.main([str(tuned)]) == 1 and prohibited.main([str(clean)]) == 0
+
+
+def _cell(col, n, value):
+    return {"location": f"p.1, Table 1, line {n}, column {col}", "quantity": col, "value": value}
+
+
+def test_a_column_is_asked_for_by_its_place_and_a_twin_is_read_again(server):
+    """A reading wrote the drop solution enthalpies a second time under the heading beside them. A column that gives
+    back another column's values is asked for again with its place named, and the new reading replaces it."""
+    t = {"table": "Table 1", "lines": 3, "keep": ["a", "b"], "order": ["phase", "a", "b"]}
+    col = lambda name, vals: "\n".join(json.dumps(_cell(name, n, v)) for n, v in enumerate(vals, 1)) + "\nEND OF PAGE"  # noqa: E731
+    # Both twins are read again: "a" gives the same values back, "b" gives its own.
+    server["replies"] = [(col("a", ["1.1", "2.2", "3.3"]), "stop"), (col("b", ["1.1", "2.2", "3.3"]), "stop"),
+                         (col("a", ["1.1", "2.2", "3.3"]), "stop"), (col("b", ["4.4", "5.5", "6.6"]), "stop")]
+    rows = lr._read_tables(lr.Model(server["url"], "stand-in"), [{"role": "user", "content": "page"}], [t], 5)
+    assert [r["value"] for r in rows] == ["1.1", "2.2", "3.3", "4.4", "5.5", "6.6"]
+    asks = [req["messages"][-1]["content"] for req in server["requests"]]
+    assert 'column 2 of 3 counted from the left: right of "phase", left of "b"' in asks[0]
+    assert "the last column" in asks[1] and "same values" not in asks[1]
+    assert asks[2].startswith('Your rows for "a"') and asks[3].startswith('Your rows for "b"') and len(asks) == 4
+
+
+def test_sub_columns_are_listed_one_by_one(server):
+    server["replies"] = [('{"table": "Table 1", "lines": 2, "columns": [{"heading": "phase", "code": "state"}, '
+                          '{"heading": "x, equilibrium", "code": "NONE"}, {"heading": "x, chemisorbed", "code": "NONE"}]}'
+                          "\nEND OF PAGE", "stop")]
+    got = lr._tables(lr.Model(server["url"], "stand-in"), [{"role": "user", "content": "page"}])
+    assert "sub-column" in server["requests"][0]["messages"][-1]["content"]
+    assert got[0]["order"] == ["phase", "x, equilibrium", "x, chemisorbed"]
+    assert got[0]["keep"] == ["x, equilibrium", "x, chemisorbed"]
+
+
+def test_a_row_with_no_value_is_set_aside():
+    keep, out = lr._split_non_values([
+        {"value": "not printed", "quantity": "x"}, {"value": "R-AlOOH", "material": "R-AlOOH", "quantity": "material"},
+        {"value": "gamma-Al2O3", "phases": ["gamma-Al2O3"]}, {"value": "zero", "quantity": "magnetic moment"},
+        {"value": "0.00"}, {"value": "<29"}, {"value_printed": "figure only", "property": "Cp"}])
+    assert [r.get("value", r.get("value_printed")) for r in keep] == ["zero", "0.00", "<29", "figure only"]
+    assert [r["value"] for r in out] == ["not printed", "R-AlOOH", "gamma-Al2O3"]
+
+
+def test_a_blank_cell_row_is_kept_apart_on_the_page(project, tmp_path, server):
+    folder = job(project, tmp_path)
+    server["replies"] = [(json.dumps(second()) + "\n" + json.dumps(row(0, value="not printed")) + "\nEND OF PAGE", "stop")]
+    lr.read_job(folder, lr.Model(server["url"], "stand-in"), fix_rounds=0, complete=False, by_column=False)
+    assert [r["value"] for r in pj._jsonl(lr.open_job(folder).output)] == ["101.7"]
+    assert json.loads((folder / "not_values.jsonl").read_text(encoding="utf-8"))["value"] == "not printed"
+
+
+def test_the_text_is_asked_for_on_a_page_without_a_table(project, tmp_path, server):
+    folder = job(project, tmp_path)
+    server["replies"] = [("END OF PAGE", "stop"), (json.dumps(second()) + "\nEND OF PAGE", "stop")]
+    lr.read_job(folder, lr.Model(server["url"], "stand-in"), fix_rounds=0, complete=False, by_column=False,
+                text_every_page=True)
+    assert [r["value"] for r in pj._jsonl(lr.open_job(folder).output)] == ["101.7"]
+    assert "paragraph by paragraph" in server["requests"][1]["messages"][-1]["content"]
+
+
+def test_a_caption_with_no_figure_record_is_asked_for(project, tmp_path, server, monkeypatch):
+    folder = job(project, tmp_path)
+    text = pj.page_text
+    monkeypatch.setattr(lr.pj, "page_text", lambda pk, page: text(pk, page) + "\nFigure 2. Cp of LuPO4 against T.")
+    record = {"figure_to_read": "Fig. 2", "page": 1, "data": "measured", "markers": 8, "difficulty": "hard",
+              "box": [100, 100, 900, 600]}
+    server["replies"] = [("END OF PAGE", "stop"), (json.dumps(record) + "\nEND OF PAGE", "stop")]
+    lr.read_job(folder, lr.Model(server["url"], "stand-in"), fix_rounds=0, complete=False, by_column=False,
+                figures_from_captions=True)
+    assert "caption of Figure 2" in server["requests"][1]["messages"][-1]["content"]
+    flagged = [json.loads(x) for x in (folder / "figures_to_read.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert [f["figure_to_read"] for f in flagged] == ["Fig. 2"]
+
+
+def _figure_label(series):
+    label = {k: v for k, v in second().items() if k not in ("value", "value_printed", "location", "row")}
+    label.update(series=series, value_axis="y", other_axis="T / K")
+    return json.dumps(label)
+
+
+def test_a_series_given_as_a_list_of_markers_is_read(project, tmp_path, server):
+    folder = job(project, tmp_path)
+    record = {"figure_to_read": "Fig. 1", "page": 1, "data": "measured", "markers": 2, "difficulty": "easy",
+              "box": [100, 100, 900, 600]}
+    axes = {"x_axis": [[0, 0], [1000, 10]], "y_axis": [[1000, 0], [0, 100]],
+            "points": [{"series": "this work", "at": [[500, 250], [250, 500]]}]}
+    server["replies"] = [(json.dumps(record) + "\nEND OF PAGE", "stop"), (json.dumps(axes), "stop"),
+                         (_figure_label("this work") + "\nEND OF PAGE", "stop")]
+    lr.read_job(folder, lr.Model(server["url"], "stand-in"), fix_rounds=0, complete=False, by_column=False)
+    assert [round(float(r["value"]), 1) for r in pj._jsonl(lr.open_job(folder).output)] == [75.0, 50.0]
+    assert "Never fill in an even spacing" in server["requests"][1]["messages"][-1]["content"][1]["text"]
+
+
+def test_a_figure_of_panels_is_read_one_panel_at_a_time(project, tmp_path, server):
+    folder = job(project, tmp_path)
+    record = {"figure_to_read": "Fig. 4", "page": 1, "data": "measured", "markers": 2, "difficulty": "easy",
+              "box": [100, 100, 900, 600]}
+    panels = {"panels": [{"panel": "77 m2/g", "box": [0, 0, 500, 1000]}, {"panel": "166 m2/g", "box": [500, 0, 1000, 1000]}]}
+    axes = {"x_axis": [[0, 0], [1000, 10]], "y_axis": [[1000, 0], [0, 100]],
+            "points": [{"series": "this work", "at": [500, 250]}]}
+    server["replies"] = [(json.dumps(record) + "\nEND OF PAGE", "stop"), (json.dumps(panels), "stop"),
+                         (json.dumps(axes), "stop"), (json.dumps(axes), "stop"),
+                         (_figure_label("77 m2/g: this work") + "\n" + _figure_label("166 m2/g: this work") +
+                          "\nEND OF PAGE", "stop")]
+    lr.read_job(folder, lr.Model(server["url"], "stand-in"), fix_rounds=0, complete=False, by_column=False,
+                split_panels=True)
+    rows = pj._jsonl(lr.open_job(folder).output)
+    assert [r["location"] for r in rows] == ["p.1, Fig. 4, 77 m2/g: this work, marker 1",
+                                             "p.1, Fig. 4, 166 m2/g: this work, marker 1"]
+    assert 'the panel "166 m2/g" of Fig. 4' in server["requests"][3]["messages"][-1]["content"][1]["text"]
+    # Each panel is cut from its own half of the figure, closer up than the whole figure.
+    views = [json.loads(x) for x in (folder / "views.jsonl").read_text(encoding="utf-8").splitlines()]
+    clips = [v.get("clip") for v in views if v.get("clip")]
+    assert len(clips) == 3 and clips[1][2] < clips[2][2]
