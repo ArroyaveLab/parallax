@@ -58,20 +58,21 @@ changes.
 Two open models were tested as the ORCHID pass's readers on 38 papers of a review of surface energetics in oxides,
 sulfides and selenides, each paper read three times (reader A, reader B and the scout), one reading per 80 GB A100 on
 ASU's Sol cluster (`sol/run_readers.slurm`). The key is the Sonnet pass of the same papers: two readers, a scout and a
-Claude reviewer, settled on the page images. The rules each model gets on top of the protocol, and the reader fixes
-below, were written from mistakes on a pilot paper and 9 of the 38; the other 29 were not looked at while tuning and
-are the test.
+Claude reviewer, settled on the page images, plus the values the scout found and both readers missed. The rules each
+model gets on top of the protocol, and the reader fixes below, were written from mistakes on a pilot paper and 9 of the
+38; the other 29 were not looked at while tuning and are the test.
 
-Values from the text and tables of the 29 test papers (2,091 in the key), matched by page and number:
+Values from the text and tables of the 29 test papers (2,226 in the key), matched by page and number:
 
 | Model | Reader A | Reader B | A and B together | Rows outside the key, per reader |
 |---|---|---|---|---|
-| Inkling 2 Mini (Thinking Machines) | 1,957 | 2,017 | 2,044 (97.8%) | about 1,200 |
-| Gemma 4 31B (Google, 4-bit) | 1,935 | 1,930 | 1,961 (93.8%) | about 2,700 |
+| Inkling 2 Mini (Thinking Machines) | 2,039 | 2,091 | 2,131 (95.7%) | about 1,100 |
+| Gemma 4 31B (Google, 4-bit) | 2,051 | 2,049 | 2,081 (93.5%) | about 2,600 |
 
 The rows outside the key are mostly values the protocol leaves out (facet area fractions, bond lengths, IR bands,
 table labels); they cost the reviewer time, not accuracy. What both readers of a model miss is mostly side values:
-slab areas, chemical potential limits, particle sizes, values printed as ranges.
+chemical potential limits, desorption temperatures, transition sizes. A third of what both Gemma readers miss is the
+signed energy differences of one paper whose signs a math font hides (below).
 
 Gemma copies numbers from the text layer, Inkling reads them off the page image. Two faults of the text layer cost
 Gemma most, and the reader now handles both.
