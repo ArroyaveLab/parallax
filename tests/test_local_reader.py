@@ -114,6 +114,18 @@ def test_scout_job_gets_the_scout_prompt(project, tmp_path):
     assert lr.open_job(folder).meta["reader"] == "S"
 
 
+def test_a_scout_note_is_kept_as_a_row(project, tmp_path, server):
+    """Scout notes carry `value_printed`, not `value`; a filter that knew only `value` dropped every one of them."""
+    folder = job(project, tmp_path, "S")
+    note = {"paper": "T", "ledger_id": "T001", "row": 1, "material": "LuPO4", "property": "heat capacity",
+            "value_printed": "101.7", "unit": "J/(mol K)", "source": "this work", "location": "p.1, text",
+            "quote": SECOND, "image_checked": "p.1"}
+    server["replies"] = [(json.dumps(note) + "\nEND OF PAGE", "stop")]
+    out = lr.read_job(folder, lr.Model(server["url"], "stand-in"), complete=False, by_column=False, fix_rounds=0)
+    rows = pj._jsonl(lr.open_job(folder).output)
+    assert out["rows"] == 1 and [r["value_printed"] for r in rows] == ["101.7"]
+
+
 def test_check_pass_adds_skipped_rows_once(project, tmp_path, server):
     """The check pass writes a row the first answer left out, and a row already written is not written twice."""
     folder = job(project, tmp_path)

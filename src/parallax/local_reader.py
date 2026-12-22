@@ -309,14 +309,15 @@ def _read_page(model: Model, base: list[dict], max_parts: int) -> tuple[list[dic
 
 def _complete_page(model: Model, base: list[dict], rows: list[dict], max_parts: int) -> list[dict]:
     """One more pass over the page for values that have no row yet. Models tend to stop a long table early."""
-    written = "\n".join(f"{r.get('location', '')} | {r.get('quantity', '')} | {r.get('value', '')}" for r in rows)
+    written = "\n".join(f"{r.get('location', '')} | {r.get('quantity', r.get('property', ''))} | {_value(r)}"
+                        for r in rows)
     ask = ("These are the rows you wrote for this page (location | quantity | value):\n\n" + (written or "(none)") +
            "\n\nLook at the page image again. Go through every table line by line, every column this protocol keeps, "
            "and every paragraph. Write the rows still missing, whole, one JSON object per line, then "
            f"{END}. If nothing is missing, write {END} alone.")
     got, _, _ = _read_page(model, [*base, {"role": "user", "content": ask}], max_parts)
-    have = {(str(r.get("location")), str(r.get("value"))) for r in rows}
-    return [r for r in got if (str(r.get("location")), str(r.get("value"))) not in have]
+    have = {(str(r.get("location")), _value(r)) for r in rows}
+    return [r for r in got if (str(r.get("location")), _value(r)) not in have]
 
 
 # Words for a column that gives no entry. NONE is not among them: in the protocol it is the code of a kept value that
@@ -547,7 +548,8 @@ def _drop_repeats(rows: list[dict]) -> tuple[list[dict], list[dict]]:
     seen, out, dropped = set(), [], []
     for r in rows:
         key = _place(r) or (re.sub(r"\s+", " ", str(r.get("location", ""))).strip().lower(),
-                            str(r.get("value", "")).replace(" ", ""), str(r.get("quantity", "")).strip().lower())
+                            _value(r).replace(" ", ""),
+                            str(r.get("quantity", r.get("property", ""))).strip().lower())
         if key in seen:
             dropped.append(r)
         else:
@@ -560,7 +562,7 @@ def _new_values(have: list[dict], more: list[dict]) -> list[dict]:
     """Rows of `more` whose value the rows in `have` do not already hold as often, counted per table and value."""
     def key(r):
         table = re.search(r"Table\s+[\w.]+?(?=[,;\s]|$)", str(r.get("location", "")))
-        return (table.group(0) if table else "", str(r.get("value", "")).replace(" ", ""))
+        return (table.group(0) if table else "", _value(r).replace(" ", ""))
     left = {}
     for r in have:
         left[key(r)] = left.get(key(r), 0) + 1
@@ -572,6 +574,11 @@ def _new_values(have: list[dict], more: list[dict]) -> list[dict]:
         else:
             out.append(r)
     return out
+
+
+def _value(r: dict) -> str:
+    """A reader's row holds `value`; a scout's note holds the value as printed."""
+    return str(r.get("value", r.get("value_printed", "")))
 
 
 def _is_misprint(r: dict) -> bool:
@@ -725,7 +732,7 @@ def read_job(folder: Path, model: Model, zoom: float | None = None, fix_rounds: 
             with (pk.folder / "page_notes.jsonl").open("a", encoding="utf-8") as f:
                 f.write(json.dumps({**notes[-1], "page_seen": page}, ensure_ascii=False) + "\n")
         got = [r for r in got + extra if not _is_page_note(r)
-               and (_is_figure(r) or _is_misprint(r) or "quantity" in r or "value" in r)]
+               and (_is_figure(r) or _is_misprint(r) or "quantity" in r or "value" in r or "value_printed" in r)]
         figures = list({str(r.get("figure_to_read")): r for r in got if _is_figure(r)}.values())
         misprints = [r for r in got if _is_misprint(r) and not _is_figure(r)]
         rows, repeats = _drop_repeats([r for r in got if not _is_misprint(r) and not _is_figure(r)])
