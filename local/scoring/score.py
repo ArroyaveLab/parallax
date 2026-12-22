@@ -111,6 +111,25 @@ def match(key_rows: list[dict], reader_rows: list[dict]) -> tuple[list[dict], li
     return missed, extra, found
 
 
+LIMIT = re.compile(r"\s*(<=|>=|<|>|\u2264|\u2265)")
+
+
+def limit_lost(key_rows: list[dict], reader_rows: list[dict]) -> int:
+    """Key values printed as a limit ("<20") that the reader matched only by number: the number agrees and the
+    limit was lost, which the match above cannot see."""
+    def with_limit(rows):
+        return Counter((k, m.group(1).replace("\u2264", "<=").replace("\u2265", ">=") if (m := LIMIT.match(str(r.get("value", "")))) else "")
+                       for r in rows if (k := key_of(r)))
+    key, got = with_limit(key_rows), with_limit(reader_rows)
+    numbers = Counter(k for (k, _) in got.elements())
+    lost = 0
+    for (k, sign), n in key.items():
+        if sign:
+            right = min(n, got[(k, sign)])
+            lost += min(n - right, max(0, numbers[k] - got[(k, sign)]))
+    return lost
+
+
 def brief(r: dict) -> dict:
     return {k: r.get(k, "") for k in ("location", "property_code", "topic", "quantity", "value", "unit",
                                       "uncertainty", "phases", "value_type", "quote")}
@@ -167,7 +186,8 @@ def main() -> int:
     for tag, rows in readers.items():
         missed, extra, found = match(key, rows)
         summary.append({"paper": p, "reader": tag, "key_rows": len(key), "reader_rows": len(rows), "found": found,
-                        "missed": len(missed), "wrong_sign": wrong_sign(missed, extra), "extra": len(extra),
+                        "missed": len(missed), "wrong_sign": wrong_sign(missed, extra),
+                        "limit_lost": limit_lost(key, rows), "extra": len(extra),
                         "recall": round(found / len(key), 3) if key else "",
                         "out_of_scope_rows": out_of_scope.get(tag, ""),
                         "figures_in_key": len(key_figures), "figures_flagged": len(detail_flags.get(tag, [])) if tag in detail_flags else ""})

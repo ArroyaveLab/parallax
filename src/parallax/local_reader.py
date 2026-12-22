@@ -26,6 +26,7 @@ import re
 import shutil
 import sys
 import time
+import unicodedata
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
@@ -294,11 +295,32 @@ def _system(pk: pj.Packet, pages: int, whole_text: bool) -> str:
     return "\n\n".join(parts)
 
 
+def _page_end(pdf: Path, page: int, length: int = 500) -> str:
+    """The last running text of a page: the bottom of its rightmost column, without the header, the page number and
+    captions. Empty when the page has no text layer."""
+    with pymupdf.open(pdf) as doc:
+        p = doc[page - 1]
+        top, bottom, width = p.rect.y0 + 0.08 * p.rect.height, p.rect.y0 + 0.96 * p.rect.height, p.rect.width
+        blocks = [b for b in p.get_text("blocks") if b[6] == 0 and b[3] > top and b[1] < bottom
+                  and b[2] - b[0] > 0.15 * width and not re.match(r"\s*(?:Fig|FIG|Table|TABLE|Scheme)", b[4])]
+    if not blocks:
+        return ""
+    right = max(b[0] for b in blocks)
+    column = sorted((b for b in blocks if b[0] > right - 0.1 * width), key=lambda b: b[1])
+    return re.sub(r"\s+", " ", " ".join(b[4] for b in column)).strip()[-length:]
+
+
 def _page_message(pk: pj.Packet, page: int, pages: int, zoom: float) -> dict:
     png, _ = pj.page_png(pk, page, zoom)
     pj.record_view(pk, page, zoom, None, False)
+    before = _page_end(pk.pdf, page - 1) if page > 1 else ""
+    # A sentence cut by the page break hides its subject: "between bulk spha-" / "lerite and bulk wurtzite is 3.61".
+    joined = (f"The page before, p.{page - 1}, ends with this text:\n\n{before}\n\nWhen the first sentence of p.{page} "
+              "goes on from it, read the two parts as one sentence, and take the phases, the quantity and the "
+              f"conditions of a value on p.{page} from the whole sentence. Values printed in this ending belong to "
+              f"p.{page - 1}: write no row for them, and quote only from p.{page}.\n\n") if before else ""
     words = (f"Page {page} of {pages} (p.{page}). Its text layer, for copying quotes:\n\n{pj.page_text(pk, page)}\n\n"
-             f"Write the rows of every value on this page, then {END}.")
+             f"{joined}Write the rows of every value on this page, then {END}.")
     return {"role": "user", "content": [{"type": "text", "text": words},
                                         {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{png}"}}]}
 
@@ -740,6 +762,175 @@ def _drop_repeats(rows: list[dict]) -> tuple[list[dict], list[dict]]:
     return out, dropped
 
 
+PRINTED_NUMBER = re.compile(r"\d[\d.,:]*(?:\s*(?:[-\u2013\u2014]|to|and)\s*\d[\d.,]*)?")
+
+
+def _compact(s: str) -> str:
+    """Text without blanks, hyphens and ligatures, so a quote matches the text layer across line breaks."""
+    return re.sub(r"[\s\-\u00ad\u2010]", "", unicodedata.normalize("NFKC", s))
+
+
+def _spot(r: dict, page: str) -> tuple[int, str] | None:
+    """Where on the page (already compact) a text row's number is printed. None when that is not certain: the quote or
+    the number in it is not found exactly once."""
+    if re.search(r"(?i)\b(?:table|fig)", str(r.get("location", ""))):
+        return None
+    number = PRINTED_NUMBER.search(str(r.get("value_printed", "")))
+    quote = _compact(str(r.get("quote", "")))
+    if not number or not quote or page.count(quote) != 1:
+        return None
+    digits = _compact(number.group(0)).rstrip(".,:")
+    at = [m.start() for m in re.finditer(rf"(?<![\d.]){re.escape(digits)}(?!\d|[.:]\d)", quote)]
+    return (page.index(quote) + at[0], digits) if len(at) == 1 else None
+
+
+def _same_material(a: dict, b: dict) -> bool:
+    """Whether two rows name one phase, whatever sample code stands beside it. Nano and bulk of one phase are two."""
+    def names(r):
+        for p in r.get("phases") or [r.get("material", "")]:
+            p = re.sub(r"\([^)]*\)", "", str(p)).lower()
+            size = {w for w in ("nano", "bulk") if w in p}
+            yield re.sub(r"\bnano\w*|\bbulk\b|[\s\-]", "", p), size
+    return any(x and x == y and (s == t or not s or not t) for x, s in names(a) for y, t in names(b))
+
+
+def _same_entry(a: dict, b: dict) -> bool:
+    def plain(r, k):
+        return re.sub(r"[\s^]", "", str(r.get(k, ""))).lower()
+    conditions = [set(re.findall(r"\d+(?:\.\d+)?", str(r.get("conditions", "")))) for r in (a, b)]
+    return (_same_material(a, b) and plain(a, "property_code") == plain(b, "property_code")
+            and plain(a, "value_type") == plain(b, "value_type") and plain(a, "unit") == plain(b, "unit")
+            and (not all(conditions) or bool(conditions[0] & conditions[1])))
+
+
+def _drop_same_spot(rows: list[dict], page_text: str) -> tuple[list[dict], list[dict]]:
+    """Text rows that give one printed number of the page twice for the same material, kept once. The free pass and the
+    text pass name a place in their own words ("Sec. 3.4", "paragraph 4"), so the place is found on the page itself.
+    One number given for two phases, or under two conditions, is two entries and stays."""
+    page = _compact(page_text)
+    out, dropped, held = [], [], {}
+    for r in rows:
+        spot = _spot(r, page)
+        twin = next((i for i in held.get(spot, []) if _same_entry(out[i], r)), None) if spot else None
+        if twin is None:
+            if spot:
+                held.setdefault(spot, []).append(len(out))
+            out.append(r)
+            continue
+
+        def as_printed(x):
+            return all(d in str(x.get("value_printed", "")) for d in re.findall(r"\d+(?:\.\d+)?", _value(x)))
+        # A value turned into something else (50:50 written as 0.5) gives way to the copy that kept the digits.
+        if as_printed(r) and not as_printed(out[twin]):
+            out[twin], r = r, out[twin]
+        dropped.append(r)
+    return out, dropped
+
+
+LIMIT_SIGNS = {"<": "<", "\u2264": "<=", "\u2266": "<=", "\u2a7d": "<=", "\u2272": "<=", "<=": "<=",
+               ">": ">", "\u2265": ">=", "\u2267": ">=", "\u2a7e": ">=", "\u2273": ">=", ">=": ">="}
+LIMIT_WORDS = [(r"(?:at least|(?:no|not) (?:less|lower|smaller) than)", ">="),
+               (r"(?:at most|(?:no|not) (?:more|higher|larger|greater) than)", "<="),
+               (r"(?:below|under|(?:less|lower|smaller|fewer) tha[nt])", "<"),
+               (r"(?:above|over|exceed(?:s|ed|ing)?|(?:more|higher|larger|greater) than)", ">")]
+SIGN = "|".join(re.escape(s) for s in sorted(LIMIT_SIGNS, key=len, reverse=True))
+BARE_NUMBER = re.compile(r"[-\u2212]?\d+(?:\.\d+)?")
+# What a text layer leaves of a sign it has no code for.
+UNREADABLE = "[\x00-\x08\x0e-\x1f\ufffd\ue000-\uf8ff]"
+
+
+def _number_pattern(value: str) -> str:
+    return rf"([-\u2212\u2013]?)\s*{re.escape(value.lstrip('-' + chr(0x2212)))}(?![\d]|\.\d|\s*(?:to|[-\u2013])\s*\d)"
+
+
+def _limit_sign(r: dict) -> tuple[str, bool] | None:
+    """The limit printed before a row's number ("< 20", "at least 216") and whether that number is negative."""
+    value = _value(r).strip()
+    # A value written with its limit in it ("below 923", "\u2264 9") gets the one form the key uses.
+    if m := re.fullmatch(rf"({SIGN})\s*({BARE_NUMBER.pattern})", value):
+        return LIMIT_SIGNS[m.group(1)], m.group(2).startswith(("-", "\u2212"))
+    for words, sign in LIMIT_WORDS:
+        if m := re.fullmatch(rf"(?i){words}\s+({BARE_NUMBER.pattern})", value):
+            return sign, m.group(1).startswith(("-", "\u2212"))
+    if not BARE_NUMBER.fullmatch(value):
+        return None
+    number, printed, quote = _number_pattern(value), str(r.get("value_printed", "")), str(r.get("quote", ""))
+    if m := re.match(rf"\s*({SIGN})\s*{number}", printed):
+        return LIMIT_SIGNS[m.group(1)], bool(m.group(2))
+    for words, sign in LIMIT_WORDS:
+        if m := re.match(rf"(?i)\s*{words}\s+{number}", printed):
+            return sign, bool(m.group(1))
+    # Only the sign itself counts in a quote: words there ("forms below 12.2 mol.%") can belong to the quantity.
+    found = re.findall(rf"(?<![\d.]){number}", quote)
+    m = re.search(rf"({SIGN})\s*{number}", quote)
+    if m and len(found) == 1 and not re.search(rf"\d\s*(?:{SIGN})\s*\w+\s*(?:{SIGN})\s*{number}", quote):
+        return LIMIT_SIGNS[m.group(1)], bool(m.group(2))
+    return None
+
+
+def _keep_limits(rows: list[dict]) -> int:
+    """Put a printed limit back on values written without it: "< 20" is not 20, and not -20. Returns how many."""
+    n = 0
+    for r in rows:
+        got = _limit_sign(r)
+        if got:
+            sign, negative = got
+            digits = BARE_NUMBER.search(_value(r)).group(0).lstrip("-\u2212")
+            new = f"{sign}{'-' if negative else ''}{digits}"
+            if new != _value(r).strip():
+                r["value" if "value" in r else "value_printed"] = new
+                n += 1
+    return n
+
+
+def _ask_signs(model: Model, base: list[dict], rows: list[dict]) -> dict:
+    """Where the text layer holds an unreadable character before a number, ask what the page image prints there. Only a
+    limit is written into the value. A minus the reader did not write is reported, never set."""
+    unsure = []
+    for r in rows:
+        value = _value(r).strip()
+        if re.fullmatch(r"\d+(?:\.\d+)?", value):
+            for s in (str(r.get("value_printed", "")), str(r.get("quote", ""))):
+                if m := re.search(rf"{UNREADABLE}\s*{re.escape(value)}(?![\d]|\.\d)", s):
+                    # The quote shows the model where to look; the character itself is shown as [?].
+                    words = str(r.get("quote", "")) or s
+                    unsure.append((r, re.sub(rf"{UNREADABLE}(?=\s*{re.escape(value)}(?![\d]|\.\d))", "[?]", words), value))
+                    break
+    if not unsure:
+        return {}
+    listing = "\n".join(f"{n}: number {v} in: {re.sub(UNREADABLE, ' ', q)}" for n, (_, q, v) in enumerate(unsure, 1))
+    ask = ("The text layer of this page holds an unreadable character, shown as [?], right before these numbers:\n\n"
+           f"{listing}\n\nFind each one on the page image and read the character printed there. Write one JSON object "
+           'per line, {"n": 1, "sign": "<"}, where sign is the character as printed: <, \u2264, >, \u2265, \u2212, ~, '
+           f'\u00b1, or "none" when nothing is printed there. Then {END}.')
+    text, _ = model.ask([*base, {"role": "user", "content": ask}])
+    limits, minus = 0, []
+    for a in parse_reply(text)[0]:
+        n, sign = a.get("n"), str(a.get("sign", "")).strip()
+        if not isinstance(n, int) or not 1 <= n <= len(unsure):
+            continue
+        r, _, value = unsure[n - 1]
+        if sign in LIMIT_SIGNS:
+            r["value" if "value" in r else "value_printed"] = LIMIT_SIGNS[sign] + value
+            limits += 1
+        elif sign in ("-", "\u2212", "\u2013"):
+            minus.append(f"{r.get('location', '')}: {value}")
+    return {"asked": len(unsure), "limits": limits, "minus_to_check": minus}
+
+
+def _keep_written_limits(pk: pj.Packet, first_line: int) -> int:
+    """The same for rows already written: a corrected row can come back without its sign."""
+    lines = [x for x in pk.output.read_text(encoding="utf-8").splitlines() if x.strip()]
+    replace = []
+    for n in range(first_line, len(lines) + 1):
+        r = json.loads(lines[n - 1])
+        if _keep_limits([r]):
+            replace.append({"line": n, "row": r})
+    if replace:
+        pj.fix_lines(pk, replace, [])
+    return len(replace)
+
+
 def _new_values(have: list[dict], more: list[dict]) -> list[dict]:
     """Rows of `more` whose value the rows in `have` do not already hold as often, counted per table and value."""
     def key(r):
@@ -926,6 +1117,10 @@ def read_job(folder: Path, model: Model, zoom: float | None = None, fix_rounds: 
         misprints = [r for r in got if _is_misprint(r) and not _is_figure(r)]
         rows, repeats = _drop_repeats([r for r in got if not _is_misprint(r) and not _is_figure(r)])
         rows, not_values = _split_non_values(rows)
+        limits = _keep_limits(rows)
+        signs = attempt(lambda: _ask_signs(model, base, rows), {})
+        rows, same_spot = _drop_same_spot(rows, pj.page_text(pk, page))
+        repeats += same_spot
         if not_values:
             with (pk.folder / "not_values.jsonl").open("a", encoding="utf-8") as f:
                 f.writelines(json.dumps({**r, "page_seen": page}, ensure_ascii=False) + "\n" for r in not_values)
@@ -947,6 +1142,8 @@ def read_job(folder: Path, model: Model, zoom: float | None = None, fix_rounds: 
         left = attempt(lambda: _fix_page(model, pk, base, before + 1, fix_rounds), None) if rows else 0
         if left is None:
             left = len(_page_errors(pk, before + 1))
+        if rows:
+            limits += _keep_written_limits(pk, before + 1)
         moved = _move_off_page(pk, before + 1, page) if rows else 0
         left -= moved
         log["pages"][str(page)] = {"rows": len(rows), "page_note": bool(notes), "tables": tables,
@@ -956,6 +1153,7 @@ def read_job(folder: Path, model: Model, zoom: float | None = None, fix_rounds: 
                                    "figures": len(figures), "not_json": bad,
                                    "closed": closed, "errors_left": left, "off_page": moved, "refused": refused,
                                    "not_values": len(not_values),
+                                   "limits_put_back": limits, "unreadable_signs": signs, "repeats": len(repeats),
                                    "seconds": round(time.time() - start, 1)}
         log["usage"] = {k: log.get("usage", {}).get(k, 0) + v for k, v in model.usage.items()}
         model.usage = dict.fromkeys(model.usage, 0)

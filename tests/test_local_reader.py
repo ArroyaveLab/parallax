@@ -3,6 +3,7 @@ import json
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
+import pymupdf
 import pytest
 from test_mcp import QUOTE, SECOND, row
 
@@ -589,3 +590,130 @@ def test_temperature_and_seed_reach_the_server(project, tmp_path, server):
     args = ["read", str(folder), "--url", server["url"], "--model", "stand-in", "--temperature", "1.0", "--seed", "3"]
     assert lr.main(args) == 0
     assert server["requests"][0]["temperature"] == 1.0 and server["requests"][0]["seed"] == 3
+
+
+def _text_row(value, printed, quote, location="p.4, Sec. 3.3", phases=("nano sphalerite",), **more):
+    return {"location": location, "value": value, "value_printed": printed, "quote": quote, "phases": list(phases),
+            "unit": "nm", "property_code": "NONE", "value_type": "measured", **more}
+
+
+@pytest.mark.parametrize("value, printed, quote, want", [
+    ("-20", "< 20", "coverage < 20 H2O/nm2", "<20"),          # a limit read as a minus
+    ("10", "below 10", "stable below 10 nm", "<10"),
+    ("216", "at least 216", "would have to be at least 216 kJ/mol", ">=216"),
+    ("9", "≤ 9", "a diameter ≤ 9 nm", "<=9"),
+    ("1", "1", "R-Al2O3(<1 m2/g, 298 K)", "<1"),                # the sign only in the quote
+    ("below 923", "below 923", "prepared at temperatures below 923 K", "<923"),
+    ("<-5", "< −5", "x < −5", "<-5"),
+])
+def test_a_printed_limit_is_put_back(value, printed, quote, want):
+    r = _text_row(value, printed, quote)
+    lr._keep_limits([r])
+    assert r["value"] == want
+
+
+@pytest.mark.parametrize("value, printed, quote", [
+    ("12.2", "12.2 mol.% Cd", "sphalerite forms below 12.2 mol.% Cd"),  # the words belong to the quantity
+    ("0.3", "0.3", "for 0.05 < x < 0.3"),                                # the end of an interval
+    ("3", "3–9", "particle size (3–9 nm)"),
+    ("850", "around 850", "transforms to wurtzite around 850 C"),
+])
+def test_no_limit_is_made_up(value, printed, quote):
+    r = _text_row(value, printed, quote)
+    assert lr._keep_limits([r]) == 0 and r["value"] == value
+
+
+def test_a_scout_note_gets_its_limit_as_printed():
+    note = {"location": "p.4", "value_printed": "20", "quote": "coverage < 20 H2O/nm2", "material": "nano sphalerite"}
+    lr._keep_limits([note])
+    assert note["value_printed"] == "<20"
+
+
+PAGE = ("The ratio changed from 50:50 and 18 and 8 nm to 80:20 and 25 and 10 nm, respectively. Increasing the "
+        "temperature to 300 C resulted in 50% sphalerite with particle size of 20 nm. The value is 1.3 J/m2 for both\n"
+        "nano sphalerite and bulk sphalerite.")
+
+
+def test_one_printed_number_written_twice_is_kept_once():
+    first = _text_row("50", "50%", "resulted in 50% sphalerite", "p.4, Sec. 3.4", ("sphalerite",), unit="%")
+    again = _text_row("50", "50%", "300 C resulted in 50% sphalerite", "p.4, paragraph 4", ("sphalerite (SP2)",),
+                      unit="%")
+    kept, dropped = lr._drop_same_spot([first, again], PAGE)
+    assert kept == [first] and dropped == [again]
+
+
+def test_the_copy_that_kept_the_printed_digits_stays():
+    ratio = _text_row("0.5", "50:50", "changed from 50:50", "p.4, paragraph 4", ("sphalerite", "wurtzite"), unit="")
+    printed = _text_row("50:50", "50:50", "The ratio changed from 50:50", "p.4, Sec. 3.4", ("sphalerite", "wurtzite"),
+                        unit="")
+    kept, dropped = lr._drop_same_spot([ratio, printed], PAGE)
+    assert kept == [printed] and dropped == [ratio]
+
+
+def test_one_number_for_two_phases_or_another_spot_stays_twice():
+    nano = _text_row("1.3", "1.3", "The value is 1.3 J/m2 for both", phases=("nano sphalerite",), unit="J/m2")
+    bulk = _text_row("1.3", "1.3", "The value is 1.3 J/m2 for both", phases=("bulk sphalerite",), unit="J/m2")
+    size = _text_row("10", "10", "25 and 10 nm, respectively", "p.4, Sec. 3.4", ("nano wurtzite",))
+    other = _text_row("10", "10", "a quote that is not on the page 10 nm", "p.4", ("nano wurtzite",))
+    kept, dropped = lr._drop_same_spot([nano, bulk, size, other], PAGE)
+    assert kept == [nano, bulk, size, other] and dropped == []
+
+
+def test_table_rows_are_left_to_the_place_check():
+    a = _text_row("50", "50%", "resulted in 50% sphalerite", "p.4, Table 2, line 3, column x")
+    b = _text_row("50", "50%", "resulted in 50% sphalerite", "p.4, Table 2, line 3, column y")
+    assert lr._drop_same_spot([a, b], PAGE) == ([a, b], [])
+
+
+def test_the_end_of_the_page_before_is_its_last_running_text(tmp_path):
+    pdf = tmp_path / "two.pdf"
+    doc = pymupdf.open()
+    p = doc.new_page(width=600, height=800)
+    p.insert_text((40, 40), "Journal of Tests 1 (2001) 1-9")                      # header
+    p.insert_textbox(pymupdf.Rect(40, 100, 290, 700), "Left column text that ends early.")
+    p.insert_textbox(pymupdf.Rect(310, 100, 560, 600), "Right column. The transition enthalpy between bulk spha-")
+    p.insert_textbox(pymupdf.Rect(310, 650, 560, 700), "Fig. 2. A caption under the column.")
+    p.insert_text((295, 780), "102")                                             # page number
+    doc.new_page(width=600, height=800).insert_textbox(pymupdf.Rect(40, 100, 560, 700),
+                                                         "lerite and bulk wurtzite is 3.61 kJ/mol.")
+    doc.save(pdf)
+    assert lr._page_end(pdf, 1).endswith("The transition enthalpy between bulk spha-")
+    assert lr._page_end(pdf, 2).endswith("3.61 kJ/mol.")
+
+
+def test_page_two_is_sent_with_the_end_of_page_one(project, tmp_path, monkeypatch):
+    folder = job(project, tmp_path)
+    pk = lr.open_job(folder)
+    monkeypatch.setattr(lr, "_page_end", lambda pdf, page: "between bulk spha-")
+    monkeypatch.setattr(pj, "page_text", lambda pk, page: "lerite and bulk wurtzite is 3.61")
+    monkeypatch.setattr(pj, "page_png", lambda pk, page, zoom: ("", zoom))
+    monkeypatch.setattr(pj, "record_view", lambda *a: None)
+    two = lr._page_message(pk, 2, 2, 2.0)["content"][0]["text"]
+    one = lr._page_message(pk, 1, 2, 2.0)["content"][0]["text"]
+    assert "ends with this text:\n\nbetween bulk spha-" in two and "write no row for them" in two
+    assert "ends with this text" not in one
+
+
+class _Answers:
+    def __init__(self, text):
+        self.text, self.asked = text, []
+
+    def ask(self, messages, max_tokens=None):
+        self.asked.append(messages[-1]["content"])
+        return self.text, False
+
+
+def test_an_unreadable_sign_is_read_off_the_image():
+    le = _text_row("9", "\x04 9", "a diameter \x04 9 nm will start converting", "p.5, Sec. 4.1")
+    neg = _text_row("44.0", "\x0344.0", "bulk water condensation (\x0344.0 kJ/mol)", "p.4, Sec. 3.3")
+    plain = _text_row("9.8", "9.8", "at a particle size of 9.8 nm", "p.5, Sec. 4.1")
+    model = _Answers('{"n": 1, "sign": "≤"}\n{"n": 2, "sign": "−"}\nEND OF PAGE')
+    out = lr._ask_signs(model, [], [le, neg, plain])
+    assert le["value"] == "<=9" and neg["value"] == "44.0" and plain["value"] == "9.8"
+    assert out == {"asked": 2, "limits": 1, "minus_to_check": ["p.4, Sec. 3.3: 44.0"]}
+    assert "[?] 9 nm" in model.asked[0] and "\x04" not in model.asked[0]
+
+
+def test_no_question_when_every_sign_is_readable():
+    model = _Answers("")
+    assert lr._ask_signs(model, [], [_text_row("-44.0", "\x0344.0", "(\x0344.0 kJ/mol)")]) == {} and not model.asked
