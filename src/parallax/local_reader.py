@@ -319,8 +319,13 @@ def _page_message(pk: pj.Packet, page: int, pages: int, zoom: float) -> dict:
               "goes on from it, read the two parts as one sentence, and take the phases, the quantity and the "
               f"conditions of a value on p.{page} from the whole sentence. Values printed in this ending belong to "
               f"p.{page - 1}: write no row for them, and quote only from p.{page}.\n\n") if before else ""
+    found, _ = _font_signs(pk.pdf, page)
+    shown = [f'"{raw}" is printed {printed}' for raw, printed in list(found.items())[:20] if printed]
+    fonts = ("A symbol font on this page stores signs as digits in the text layer: "
+             f"{'; '.join(shown)}. Copy quotes as the text layer has them, and write value_printed and value as the "
+             "page image prints them, with the sign.\n\n") if shown else ""
     words = (f"Page {page} of {pages} (p.{page}). Its text layer, for copying quotes:\n\n{pj.page_text(pk, page)}\n\n"
-             f"{joined}Write the rows of every value on this page, then {END}.")
+             f"{fonts}{joined}Write the rows of every value on this page, then {END}.")
     return {"role": "user", "content": [{"type": "text", "text": words},
                                         {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{png}"}}]}
 
@@ -958,6 +963,91 @@ def _ask_signs(model: Model, base: list[dict], rows: list[dict]) -> dict:
     return {"asked": len(unsure), "limits": limits, "minus_to_check": minus}
 
 
+# Old math fonts (Mathematical Pi and its Universal and Advent copies) print operators from digit codes and carry no map
+# back to the real character, so the text layer shows "20.043" for -0.043, "Å21" for Å^-1 and "6" for the plus-minus
+# sign. Each code here was read off the page images of the review papers (Christensen, Lazzeri, McHale, Radha, Ricca).
+_MATH_PI = {"1": "+", "2": "\u2212", "3": "\u00d7", "5": "=", "6": "\u00b1"}
+SYMBOL_DIGITS = {"MathematicalPi-One": _MATH_PI, "Universal-GreekwithMathPi": _MATH_PI, "AdvMPi-One": _MATH_PI,
+                 "AdvEls-ent5": {"1": "\u00b0"}, "AdvEls-ent8": {"7": "\u00b1"}}
+# Advent subset fonts are named by a hash and hold real digits in some papers (Piskorz 2011), so only a "2" set apart
+# from a number in the text font is read as a minus (Ricca's Table 1).
+ADVENT_SUBSET = re.compile(r"AdvP[0-9A-F]{4,}$")
+
+
+def _font_signs(pdf: Path, page: int) -> tuple[dict[str, str], set[str]]:
+    """Words of the text layer that hold a symbol font's digit, each with what the page prints, and the words that
+    stand for themselves (a real "20.043" elsewhere on the page is left alone)."""
+    found: dict[str, str] = {}
+    plain: set[str] = set()
+    with pymupdf.open(pdf) as doc:
+        if not 1 <= page <= doc.page_count:
+            return found, plain
+        blocks = doc[page - 1].get_text("rawdict")["blocks"]
+    for b in blocks:
+        for line in b.get("lines", []):
+            chars = [(c["c"], s["font"].split("+")[-1]) for s in line["spans"] for c in s["chars"]]
+            true = []
+            for i, (c, font) in enumerate(chars):
+                t = SYMBOL_DIGITS.get(font, {}).get(c, c)
+                if t == c == "2" and ADVENT_SUBSET.search(font) and i + 1 < len(chars) and chars[i + 1][1] != font \
+                        and (chars[i + 1][0].isdigit() or chars[i + 1][0] == "."):
+                    t = "\u2212"
+                true.append(t)
+            for raw, printed in zip("".join(c for c, _ in chars).split(), "".join(true).split(), strict=True):
+                if raw == printed:
+                    plain.add(raw)
+                elif found.setdefault(raw, printed) != printed:
+                    found[raw] = ""  # the same word stands for two things on this page
+    return found, plain
+
+
+def _true_signs(rows: list[dict], found: dict[str, str], plain: set[str]) -> list[str]:
+    """Put back the sign a symbol font hides in a value copied from the text layer, from the font itself."""
+    by_number = {}
+    for raw, printed in found.items():
+        if m := re.fullmatch(r"([\u2212+])(\d[\d.,]*)", printed):
+            by_number.setdefault(m.group(2), []).append(raw)
+    fixed = []
+    for r in rows:
+        value, quote = _value(r).strip(), str(r.get("quote", ""))
+        raw = value if value in found else None
+        if raw is None:
+            # the reader dropped the digit that stands for the sign: "0.043" from "20.043"
+            hits = [w for w in by_number.get(value, []) if w in quote]
+            raw = hits[0] if len(hits) == 1 else None
+        if raw is None or raw in plain or raw not in quote:
+            continue
+        m = re.fullmatch(r"([\u2212+]?)(\d[\d.,]*)(?:\u00b1(\d[\d.,]*))?", found[raw])
+        if not m:
+            continue
+        sign, number, spread = m.groups()
+        r["value"] = {"\u2212": "-", "+": "+"}.get(sign, "") + number
+        if str(r.get("value_printed", "")).strip() in (raw, value, ""):
+            r["value_printed"] = sign + number
+        if spread:
+            r["uncertainty"] = f"+/- {spread}"
+            r["uncertainty_printed"] = "\u00b1" + spread
+        fixed.append(f"{r.get('location', '')}: {raw} -> {found[raw]}")
+    return fixed
+
+
+def _set_written_signs(pk: pj.Packet, first_line: int, page: int) -> list[str]:
+    """The same for the rows of this page once written, so a corrected row cannot bring the hidden digit back."""
+    found, plain = _font_signs(pk.pdf, page)
+    if not found:
+        return []
+    lines = [x for x in pk.output.read_text(encoding="utf-8").splitlines() if x.strip()]
+    replace, fixed = [], []
+    for n in range(first_line, len(lines) + 1):
+        r = json.loads(lines[n - 1])
+        if got := _true_signs([r], found, plain):
+            replace.append({"line": n, "row": r})
+            fixed += got
+    if replace:
+        pj.fix_lines(pk, replace, [])
+    return fixed
+
+
 def _keep_written_limits(pk: pj.Packet, first_line: int) -> int:
     """The same for rows already written: a corrected row can come back without its sign."""
     lines = [x for x in pk.output.read_text(encoding="utf-8").splitlines() if x.strip()]
@@ -1184,8 +1274,10 @@ def read_job(folder: Path, model: Model, zoom: float | None = None, fix_rounds: 
         left = attempt(lambda: _fix_page(model, pk, base, before + 1, fix_rounds), None) if rows else 0
         if left is None:
             left = len(_page_errors(pk, before + 1))
+        font_signs = []
         if rows:
             limits += _keep_written_limits(pk, before + 1)
+            font_signs = _set_written_signs(pk, before + 1, page)
         moved = _move_off_page(pk, before + 1, page) if rows else 0
         left -= moved
         log["pages"][str(page)] = {"rows": len(rows), "page_note": bool(notes), "tables": tables,
@@ -1195,7 +1287,8 @@ def read_job(folder: Path, model: Model, zoom: float | None = None, fix_rounds: 
                                    "figures": len(figures), "not_json": bad,
                                    "closed": closed, "errors_left": left, "off_page": moved, "refused": refused,
                                    "not_values": len(not_values),
-                                   "limits_put_back": limits, "unreadable_signs": signs, "repeats": len(repeats),
+                                   "limits_put_back": limits, "unreadable_signs": signs, "signs_from_font": font_signs,
+                                   "repeats": len(repeats),
                                    "seconds": round(time.time() - start, 1)}
         log["usage"] = {k: log.get("usage", {}).get(k, 0) + v for k, v in model.usage.items()}
         model.usage = dict.fromkeys(model.usage, 0)

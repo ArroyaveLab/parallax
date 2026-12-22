@@ -762,3 +762,27 @@ def test_the_values_in_parentheses_are_asked_for(server):
     server["replies"] = [(col("area", ["270", "257", "218"]), "stop"), (col("water", ["0.49", "0.46", "0.27"]), "stop")]
     lr._read_tables(lr.Model(server["url"], "stand-in"), [{"role": "user", "content": "page"}], [t], 5)
     assert len(server["requests"]) == 2
+
+
+# Ricca 2015, Table 1: the minus is a "2" in a symbol font. McHale 1997: "2163.7 6 8.8" is -163.7 +/- 8.8.
+FONT_WORDS = {"20.043": "−0.043", "2163.7": "−163.7", "2876": "28±6", "Å21": "Å−1"}
+
+
+def test_a_value_copied_with_the_symbol_digit_gets_its_sign_back():
+    rows = [{"location": "p.6, Table 1", "quote": "HF 20.043 20.016", "value": "20.043", "value_printed": "20.043"},
+            {"location": "p.2", "quote": "2163.7 6 8.8 kJ", "value": "163.7", "value_printed": "163.7"},
+            {"location": "p.1", "quote": "28 7 6 nm, 2876 nm for", "value": "2876", "value_printed": "2876"}]
+    fixed = lr._true_signs(rows, FONT_WORDS, set())
+    assert len(fixed) == 3
+    assert (rows[0]["value"], rows[0]["value_printed"]) == ("-0.043", "−0.043")
+    assert (rows[1]["value"], rows[1]["value_printed"]) == ("-163.7", "−163.7")
+    assert (rows[2]["value"], rows[2]["uncertainty"], rows[2]["uncertainty_printed"]) == ("28", "+/- 6", "±6")
+
+
+def test_a_real_number_and_a_value_from_elsewhere_are_left_alone():
+    rows = [{"location": "p.6", "quote": "a = 20.043 nm", "value": "20.043"},       # 20.043 also stands for itself
+            {"location": "p.6", "quote": "about 163.7 kJ", "value": "163.7"},       # quote does not hold 2163.7
+            {"location": "p.6", "quote": "HF 20.043", "value": "-0.043", "value_printed": "−0.043"}]
+    assert lr._true_signs(rows, FONT_WORDS, {"20.043"}) == []
+    assert lr._true_signs(rows[1:2], FONT_WORDS, set()) == []
+    assert rows[1]["value"] == "163.7"
