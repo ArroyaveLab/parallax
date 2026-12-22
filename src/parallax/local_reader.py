@@ -423,15 +423,45 @@ def _project_rules(folder: Path, numbers: tuple[int, ...]) -> str:
 MINUS_HEADING = re.compile(r"^\s*[-\u2212\u2013\u2014]")
 
 
+def _second_values(rows: list[dict], page_text: str) -> str | None:
+    """A cell of the column as the text layer prints it when the column's cells hold two values, the second in
+    parentheses ("257 (20529)" under "m2/g (m2/mol)", "6 (8.1)" under "BET (XRD)"), else None. Gemma wrote only the
+    first value of such cells, 64 of Levchenko's Table 1 values. Most rows must show the pattern, so a stray
+    parenthesis does not make a column double, and a value and its uncertainty in a garbled text layer ("71.73 ( 0.72")
+    has no closing parenthesis. An uncertainty in the last digits ("5.152 (2)", Radha's Table I) is a whole number of
+    one or two digits below its value, and a column of those is not double."""
+    found, digits = [], 0
+    for r in rows:
+        v = _value(r).replace(" ", "")
+        if re.fullmatch(r"[-\u2212]?\d[\d.,]*", v):
+            m = re.search(rf"(?<![\d.]){re.escape(v)}[ \t]*\([ \t]*([-\u2212]?\d[\d.,]*)[ \t]*\)", page_text)
+            if m:
+                found.append(m.group(0))
+                second = m.group(1)
+                try:
+                    digits += re.fullmatch(r"\d{1,2}", second) is not None and \
+                        float(second) < abs(float(v.replace("\u2212", "-").replace(",", "")))
+                except ValueError:
+                    pass
+    if len(found) < 3 or len(found) < 0.6 * len(rows) or digits >= len(found) / 2:
+        return None
+    return found[0]
+
+
 def _read_tables(model: Model, base: list[dict], tables: list[dict], max_parts: int,
-                 folder: Path | None = None) -> list[dict]:
+                 folder: Path | None = None, page_text: str = "") -> list[dict]:
     """Every kept column of every table, asked for one column at a time, since models drop whole columns. A column whose
     heading carries a minus gets the project's rules on that sign quoted with the request: among seventy rules the
-    model loses them (a test run wrote a whole column of such values without the minus)."""
+    model loses them (a test run wrote a whole column of such values without the minus). A column whose cells print a
+    second value in parentheses is asked for again for that value."""
     sign_rules = _project_rules(folder, (9, 38, 52)) if folder else ""
     rows = []
     for t in tables:
         by_col = {col: _read_column(model, base, t, col, max_parts, sign_rules) for col in t["keep"]}
+        for col in t["keep"]:
+            cell = _second_values(by_col[col], page_text)
+            if cell:
+                by_col[col] = by_col[col] + _read_column(model, base, t, col, max_parts, sign_rules, second=cell)
         first = dict(by_col)
         done = set()
         for col in t["keep"]:
@@ -464,7 +494,17 @@ def _place_words(t: dict, col: str) -> str:
 
 
 def _read_column(model: Model, base: list[dict], t: dict, col: str, max_parts: int, sign_rules: str,
-                 warn: str = "") -> list[dict]:
+                 warn: str = "", second: str = "") -> list[dict]:
+    if second:
+        ask = (f"Each cell of column \"{col}\" of {t['table']} on this page prints two values, the second in "
+               f"parentheses, as in \"{second}\". You wrote the first values. Now write the rows of the values in "
+               f"parentheses: one row for every data line of the table ({t['lines']} lines), in the order printed, "
+               f"each value exactly as printed, with `quantity` and `unit` for what the value in parentheses is (the "
+               f"heading names it).{_place_words(t, col)} `location` names the table, the line and the column, with "
+               f"\"value in parentheses\". When this protocol keeps none of these values (a count of drops or runs, an "
+               f"uncertainty already written with its value), write {END} alone. Then {END}.")
+        got, _, _ = _read_page(model, [*base, {"role": "user", "content": ask}], max_parts)
+        return [r for r in got if not _is_figure(r) and not _is_misprint(r) and not _is_page_note(r)]
     ask = (f"Write the rows of column \"{col}\" of {t['table']} on this page: one row for every data line of the "
            f"table ({t['lines']} lines), in the order printed, each value exactly as printed, and a row for a "
            f"printed average or selected value of the column.{_place_words(t, col)} `location` names the table, the "
@@ -1072,7 +1112,8 @@ def read_job(folder: Path, model: Model, zoom: float | None = None, fix_rounds: 
 
         if how["tables_first"]:
             tables = _on_page(attempt(lambda: _tables(model, base), []), pj.page_text(pk, page)) if by_column else []
-            got = attempt(lambda: _read_tables(model, base, tables, max_parts, pk.folder), []) if tables else []
+            got = attempt(lambda: _read_tables(model, base, tables, max_parts, pk.folder, pj.page_text(pk, page)),
+                          []) if tables else []
             free, bad, closed = attempt(lambda: _read_page(model, base, max_parts), ([], [], False))
             got += _new_values(got, free) if tables else free
         else:
@@ -1081,7 +1122,8 @@ def read_job(folder: Path, model: Model, zoom: float | None = None, fix_rounds: 
             if tables:
                 # Both passes count: the model's list of columns can be wrong, so the column pass only adds what the
                 # free pass did not write. A value printed twice in a table stays twice.
-                got += _new_values(got, attempt(lambda: _read_tables(model, base, tables, max_parts, pk.folder), []))
+                got += _new_values(got, attempt(lambda: _read_tables(model, base, tables, max_parts, pk.folder,
+                                                                     pj.page_text(pk, page)), []))
         if tables or text_every_page:
             got += _new_values(got, attempt(lambda: _read_text(model, base, max_parts), []))
         extra = attempt(lambda: _complete_page(model, base, [r for r in got if not _is_figure(r)

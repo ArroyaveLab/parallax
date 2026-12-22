@@ -717,3 +717,48 @@ def test_an_unreadable_sign_is_read_off_the_image():
 def test_no_question_when_every_sign_is_readable():
     model = _Answers("")
     assert lr._ask_signs(model, [], [_text_row("-44.0", "\x0344.0", "(\x0344.0 kJ/mol)")]) == {} and not model.asked
+
+
+LEVCHENKO_TABLE = ("anatase (a0)\n0.49\n270 (21567)\n6 (7)\n891.8 ( 15.0 (10)\n71.23 ( 1.20\n13.6\nanatase (a1)\n0.46\n"
+                   "257 (20529)\n6 (8.1)\n898.0 ( 9.0 (7)\n71.73 ( 0.72\n13.6\nanatase (a2)\n0.27\n218 (17414)\n"
+                   "7 (9.3)\n785.4 ( 8.6 (7)\n62.74 ( 0.69\n9.3\n")
+
+
+def test_a_column_of_two_value_cells_is_found_from_the_text_layer():
+    """Levchenko's Table 1 prints "257 (20529)" under "m2/g (m2/mol)" and "6 (8.1)" under "BET (XRD)". A value with
+    its uncertainty in a garbled text layer ("71.73 ( 0.72") and a value with a count of drops ("898.0 ( 9.0 (7)")
+    are not two-value cells."""
+    rows = lambda vals: [_cell("c", n, v) for n, v in enumerate(vals, 1)]  # noqa: E731
+    assert lr._second_values(rows(["270", "257", "218"]), LEVCHENKO_TABLE) == "270 (21567)"
+    assert lr._second_values(rows(["6", "6", "7"]), LEVCHENKO_TABLE) == "6 (7)"
+    assert lr._second_values(rows(["71.23", "71.73", "62.74"]), LEVCHENKO_TABLE) is None
+    assert lr._second_values(rows(["891.8", "898.0", "785.4"]), LEVCHENKO_TABLE) is None
+    assert lr._second_values(rows(["0.49", "0.46", "0.27"]), LEVCHENKO_TABLE) is None
+    # Two cells are not enough to call a column double, nor one cell in five.
+    assert lr._second_values(rows(["270", "257"]), LEVCHENKO_TABLE) is None
+    assert lr._second_values(rows(["270", "0.46", "0.27", "13.6", "9.3"]), LEVCHENKO_TABLE) is None
+    # Radha's Table I gives an uncertainty in the last digits: "5.152 (2)" is one value.
+    radha = "m-ZrO2\n5.152 (2)\n5.206 (2)\n5.312 (2)\n98.97 (2)\n44.9 (4)\n130 (20)\n"
+    assert lr._second_values(rows(["5.152", "5.206", "5.312", "98.97"]), radha) is None
+    assert lr._second_values(rows(["44.9", "130", "98.97"]), radha) is None
+    # Barnard's Table V: the facet label of the next line is not a second value.
+    barnard = "0.90\n(100)\n1.20\n(101)\n0.75\n(001)\n"
+    assert lr._second_values(rows(["0.90", "1.20", "0.75"]), barnard) is None
+
+
+def test_the_values_in_parentheses_are_asked_for(server):
+    t = {"table": "Table 1", "lines": 3, "keep": ["surface area, m2/g (m2/mol)", "H2O content"],
+         "order": ["sample", "H2O content", "surface area, m2/g (m2/mol)"]}
+    col = lambda name, vals: "\n".join(json.dumps(_cell(name, n, v)) for n, v in enumerate(vals, 1)) + "\nEND OF PAGE"  # noqa: E731
+    server["replies"] = [(col("area", ["270", "257", "218"]), "stop"), (col("water", ["0.49", "0.46", "0.27"]), "stop"),
+                         (col("area, value in parentheses", ["21567", "20529", "17414"]), "stop")]
+    rows = lr._read_tables(lr.Model(server["url"], "stand-in"), [{"role": "user", "content": "page"}], [t], 5,
+                           page_text=LEVCHENKO_TABLE)
+    assert [r["value"] for r in rows] == ["270", "257", "218", "21567", "20529", "17414", "0.49", "0.46", "0.27"]
+    asks = [req["messages"][-1]["content"] for req in server["requests"]]
+    assert len(asks) == 3 and 'as in "270 (21567)"' in asks[2] and "values in parentheses" in asks[2]
+    # Without the page text nothing is asked a second time.
+    server["requests"].clear()
+    server["replies"] = [(col("area", ["270", "257", "218"]), "stop"), (col("water", ["0.49", "0.46", "0.27"]), "stop")]
+    lr._read_tables(lr.Model(server["url"], "stand-in"), [{"role": "user", "content": "page"}], [t], 5)
+    assert len(server["requests"]) == 2
