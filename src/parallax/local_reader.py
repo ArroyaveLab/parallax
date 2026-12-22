@@ -26,6 +26,7 @@ import re
 import shutil
 import sys
 import time
+import unicodedata
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
@@ -116,6 +117,10 @@ class Model:
     temperature: float = 0.0
     timeout: int = 1800
     seed: int | None = None
+    # Passed to the model's chat template with every request (Inkling's reasoning effort, for one).
+    template_kwargs: dict | None = None
+    # Settings to ask again with when the whole answer went into thinking and nothing was written (a lower effort).
+    retry_kwargs: dict | None = None
     usage: dict = field(default_factory=lambda: {"calls": 0, "prompt_tokens": 0, "completion_tokens": 0})
 
     def __post_init__(self):
@@ -125,12 +130,28 @@ class Model:
             raise pj.ProjectError(str(e)) from None
 
     def ask(self, messages: list[dict], max_tokens: int | None = None) -> tuple[str, bool]:
+        """The reply and whether it was cut off. A reasoning model can spend its whole answer thinking and write nothing;
+        with retry_kwargs set, such a request is asked once more with them. One test reading lost whole pages this way."""
+        calls = self.usage["calls"]
+        text, cut = self._ask(messages, max_tokens, self.template_kwargs)
+        # No call counted means the conversation left no room, which a lower effort does not change.
+        if cut and not text.strip() and self.usage["calls"] > calls:
+            self.usage["no_answer"] = self.usage.get("no_answer", 0) + 1
+            if self.retry_kwargs:
+                text, cut = self._ask(messages, max_tokens, {**(self.template_kwargs or {}), **self.retry_kwargs})
+                if text.strip():
+                    self.usage["answered_on_retry"] = self.usage.get("answered_on_retry", 0) + 1
+        return text, cut
+
+    def _ask(self, messages: list[dict], max_tokens: int | None, template_kwargs: dict | None) -> tuple[str, bool]:
         """The reply and whether it was cut off at max_tokens. When the conversation leaves less room than max_tokens,
         the answer gets the room there is; with almost none left the reply is empty and counts as cut off."""
         limit = max_tokens or self.max_tokens
         req_body = {"model": self.name, "messages": messages, "max_tokens": limit, "temperature": self.temperature}
         if self.seed is not None:
             req_body["seed"] = self.seed
+        if template_kwargs:
+            req_body["chat_template_kwargs"] = template_kwargs
         body = json.dumps(req_body).encode()
         headers = {"Content-Type": "application/json"}
         if key := os.environ.get("PARALLAX_MODEL_KEY"):
@@ -153,7 +174,7 @@ class Model:
                 self.usage["context_full"] = self.usage.get("context_full", 0) + 1
                 if room < 1024 or max_tokens:
                     return "", True
-                return self.ask(messages, room)
+                return self._ask(messages, room, template_kwargs)
             except (urllib.error.URLError, TimeoutError):
                 if attempt == 2:
                     raise
@@ -274,11 +295,37 @@ def _system(pk: pj.Packet, pages: int, whole_text: bool) -> str:
     return "\n\n".join(parts)
 
 
+def _page_end(pdf: Path, page: int, length: int = 500) -> str:
+    """The last running text of a page: the bottom of its rightmost column, without the header, the page number and
+    captions. Empty when the page has no text layer."""
+    with pymupdf.open(pdf) as doc:
+        p = doc[page - 1]
+        top, bottom, width = p.rect.y0 + 0.08 * p.rect.height, p.rect.y0 + 0.96 * p.rect.height, p.rect.width
+        blocks = [b for b in p.get_text("blocks") if b[6] == 0 and b[3] > top and b[1] < bottom
+                  and b[2] - b[0] > 0.15 * width and not re.match(r"\s*(?:Fig|FIG|Table|TABLE|Scheme)", b[4])]
+    if not blocks:
+        return ""
+    right = max(b[0] for b in blocks)
+    column = sorted((b for b in blocks if b[0] > right - 0.1 * width), key=lambda b: b[1])
+    return re.sub(r"\s+", " ", " ".join(b[4] for b in column)).strip()[-length:]
+
+
 def _page_message(pk: pj.Packet, page: int, pages: int, zoom: float) -> dict:
     png, _ = pj.page_png(pk, page, zoom)
     pj.record_view(pk, page, zoom, None, False)
+    before = _page_end(pk.pdf, page - 1) if page > 1 else ""
+    # A sentence cut by the page break hides its subject: "between bulk spha-" / "lerite and bulk wurtzite is 3.61".
+    joined = (f"The page before, p.{page - 1}, ends with this text:\n\n{before}\n\nWhen the first sentence of p.{page} "
+              "goes on from it, read the two parts as one sentence, and take the phases, the quantity and the "
+              f"conditions of a value on p.{page} from the whole sentence. Values printed in this ending belong to "
+              f"p.{page - 1}: write no row for them, and quote only from p.{page}.\n\n") if before else ""
+    found, _ = _font_signs(pk.pdf, page)
+    shown = [f'"{raw}" is printed {printed}' for raw, printed in list(found.items())[:20] if printed]
+    fonts = ("A symbol font on this page stores signs as digits in the text layer: "
+             f"{'; '.join(shown)}. Copy quotes as the text layer has them, and write value_printed and value as the "
+             "page image prints them, with the sign.\n\n") if shown else ""
     words = (f"Page {page} of {pages} (p.{page}). Its text layer, for copying quotes:\n\n{pj.page_text(pk, page)}\n\n"
-             f"Write the rows of every value on this page, then {END}.")
+             f"{fonts}{joined}Write the rows of every value on this page, then {END}.")
     return {"role": "user", "content": [{"type": "text", "text": words},
                                         {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{png}"}}]}
 
@@ -309,14 +356,15 @@ def _read_page(model: Model, base: list[dict], max_parts: int) -> tuple[list[dic
 
 def _complete_page(model: Model, base: list[dict], rows: list[dict], max_parts: int) -> list[dict]:
     """One more pass over the page for values that have no row yet. Models tend to stop a long table early."""
-    written = "\n".join(f"{r.get('location', '')} | {r.get('quantity', '')} | {r.get('value', '')}" for r in rows)
+    written = "\n".join(f"{r.get('location', '')} | {r.get('quantity', r.get('property', ''))} | {_value(r)}"
+                        for r in rows)
     ask = ("These are the rows you wrote for this page (location | quantity | value):\n\n" + (written or "(none)") +
            "\n\nLook at the page image again. Go through every table line by line, every column this protocol keeps, "
            "and every paragraph. Write the rows still missing, whole, one JSON object per line, then "
            f"{END}. If nothing is missing, write {END} alone.")
     got, _, _ = _read_page(model, [*base, {"role": "user", "content": ask}], max_parts)
-    have = {(str(r.get("location")), str(r.get("value"))) for r in rows}
-    return [r for r in got if (str(r.get("location")), str(r.get("value"))) not in have]
+    have = {(str(r.get("location")), _value(r)) for r in rows}
+    return [r for r in got if (str(r.get("location")), _value(r)) not in have]
 
 
 # Words for a column that gives no entry. NONE is not among them: in the protocol it is the code of a kept value that
@@ -334,7 +382,10 @@ def _tables(model: Model, base: list[dict]) -> list[dict]:
            '(temperature, composition, sample), or not_kept when this protocol keeps none of its values>", "why": '
            '"<for state or not_kept: which rule or table of the protocol says so>"}]}. A measured or calculated '
            'pressure, heat, entropy, Gibbs energy or equilibrium constant is a value, not a state. Name every column of '
-           f"the table, left to right, also the ones not kept. Count the lines from the image. Then {END}. A page "
+           'the table, left to right, also the ones not kept. A heading printed over two or more sub-columns gives one '
+           'column for each sub-column, named "<heading>, <sub-heading>" (x over equilibrium and chemisorbed is "x, '
+           'equilibrium" and "x, chemisorbed"). '
+           f"Count the lines from the image. Then {END}. A page "
            f"without a data table gets {END} alone.")
     text, _ = model.ask([*base, {"role": "user", "content": ask}])
     out = []
@@ -342,7 +393,9 @@ def _tables(model: Model, base: list[dict]) -> list[dict]:
         if not isinstance(t.get("table"), str):
             continue
         cols = t.get("columns")
+        order = []
         if isinstance(cols, list):
+            order = [str(c.get("heading")) for c in cols if isinstance(c, dict) and c.get("heading")]
             keep = [str(c.get("heading")) for c in cols if isinstance(c, dict) and c.get("heading")
                     and str(c.get("code", "")).strip().lower() not in NOT_KEPT]
             left = [{"heading": str(c.get("heading")), "code": str(c.get("code")), "why": str(c.get("why", ""))}
@@ -350,7 +403,8 @@ def _tables(model: Model, base: list[dict]) -> list[dict]:
         else:
             keep, left = [str(c) for c in t.get("keep") or []], []
         if keep:
-            out.append({"table": t["table"].strip(), "lines": t.get("lines"), "keep": keep, "not_kept": left})
+            out.append({"table": t["table"].strip(), "lines": t.get("lines"), "keep": keep, "not_kept": left,
+                        "order": order or keep})
     return out
 
 
@@ -374,24 +428,110 @@ def _project_rules(folder: Path, numbers: tuple[int, ...]) -> str:
 MINUS_HEADING = re.compile(r"^\s*[-\u2212\u2013\u2014]")
 
 
+def _second_values(rows: list[dict], page_text: str) -> str | None:
+    """A cell of the column as the text layer prints it when the column's cells hold two values, the second in
+    parentheses ("257 (20529)" under "m2/g (m2/mol)", "6 (8.1)" under "BET (XRD)"), else None. Gemma wrote only the
+    first value of such cells, 64 of Levchenko's Table 1 values. Most rows must show the pattern, so a stray
+    parenthesis does not make a column double, and a value and its uncertainty in a garbled text layer ("71.73 ( 0.72")
+    has no closing parenthesis. An uncertainty in the last digits ("5.152 (2)", Radha's Table I) is a whole number of
+    one or two digits below its value, and a column of those is not double."""
+    found, digits = [], 0
+    for r in rows:
+        v = _value(r).replace(" ", "")
+        if re.fullmatch(r"[-\u2212]?\d[\d.,]*", v):
+            m = re.search(rf"(?<![\d.]){re.escape(v)}[ \t]*\([ \t]*([-\u2212]?\d[\d.,]*)[ \t]*\)", page_text)
+            if m:
+                found.append(m.group(0))
+                second = m.group(1)
+                try:
+                    digits += re.fullmatch(r"\d{1,2}", second) is not None and \
+                        float(second) < abs(float(v.replace("\u2212", "-").replace(",", "")))
+                except ValueError:
+                    pass
+    if len(found) < 3 or len(found) < 0.6 * len(rows) or digits >= len(found) / 2:
+        return None
+    return found[0]
+
+
 def _read_tables(model: Model, base: list[dict], tables: list[dict], max_parts: int,
-                 folder: Path | None = None) -> list[dict]:
+                 folder: Path | None = None, page_text: str = "") -> list[dict]:
     """Every kept column of every table, asked for one column at a time, since models drop whole columns. A column whose
     heading carries a minus gets the project's rules on that sign quoted with the request: among seventy rules the
-    model loses them (a test run wrote a whole column of such values without the minus)."""
+    model loses them (a test run wrote a whole column of such values without the minus). A column whose cells print a
+    second value in parentheses is asked for again for that value."""
     sign_rules = _project_rules(folder, (9, 38, 52)) if folder else ""
     rows = []
     for t in tables:
+        by_col = {col: _read_column(model, base, t, col, max_parts, sign_rules) for col in t["keep"]}
         for col in t["keep"]:
-            ask = (f"Write the rows of column \"{col}\" of {t['table']} on this page: one row for every data line of the "
-                   f"table ({t['lines']} lines), in the order printed, each value exactly as printed, and a row for a "
-                   f"printed average or selected value of the column. `location` names the table, the line and the "
-                   f"column. Only this column. Then {END}.")
-            if sign_rules and MINUS_HEADING.match(col):
-                ask += f"\n\nThis heading carries a minus. The project's rules on it:\n\n{sign_rules}"
-            got, _, _ = _read_page(model, [*base, {"role": "user", "content": ask}], max_parts)
-            rows += [r for r in got if not _is_figure(r) and not _is_misprint(r)]
+            cell = _second_values(by_col[col], page_text)
+            if cell:
+                by_col[col] = by_col[col] + _read_column(model, base, t, col, max_parts, sign_rules, second=cell)
+        first = dict(by_col)
+        done = set()
+        for col in t["keep"]:
+            twin = _twin_column(col, first)
+            if twin is None or col in done:
+                continue
+            # Two columns with the very same values: one was read in the other's place (a reading wrote the drop
+            # solution enthalpies a second time under the heading beside them). Which one is not known, so both are
+            # read again, and a new reading that differs from the other column's values replaces the old one.
+            for a, b in ((col, twin), (twin, col)):
+                warn = (f"Your rows for \"{a}\" have the same values as your rows for \"{b}\", so one of them was "
+                        f"read from the wrong column. Find \"{a}\" by its place and read it again.")
+                again = _read_column(model, base, t, a, max_parts, sign_rules, warn)
+                if again and _numbers(again) != _numbers(first[b]):
+                    by_col[a] = again
+            done |= {col, twin}
+        for col in t["keep"]:
+            rows += by_col[col]
     return rows
+
+
+def _place_words(t: dict, col: str) -> str:
+    order = t.get("order") or t["keep"]
+    if col not in order or len(order) < 2:
+        return ""
+    i = order.index(col)
+    left = f"right of \"{order[i - 1]}\"" if i > 0 else "the first column"
+    right = f"left of \"{order[i + 1]}\"" if i + 1 < len(order) else "the last column"
+    return f" It is column {i + 1} of {len(order)} counted from the left: {left}, {right}."
+
+
+def _read_column(model: Model, base: list[dict], t: dict, col: str, max_parts: int, sign_rules: str,
+                 warn: str = "", second: str = "") -> list[dict]:
+    if second:
+        ask = (f"Each cell of column \"{col}\" of {t['table']} on this page prints two values, the second in "
+               f"parentheses, as in \"{second}\". You wrote the first values. Now write the rows of the values in "
+               f"parentheses: one row for every data line of the table ({t['lines']} lines), in the order printed, "
+               f"each value exactly as printed, with `quantity` and `unit` for what the value in parentheses is (the "
+               f"heading names it).{_place_words(t, col)} `location` names the table, the line and the column, with "
+               f"\"value in parentheses\". When this protocol keeps none of these values (a count of drops or runs, an "
+               f"uncertainty already written with its value), write {END} alone. Then {END}.")
+        got, _, _ = _read_page(model, [*base, {"role": "user", "content": ask}], max_parts)
+        return [r for r in got if not _is_figure(r) and not _is_misprint(r) and not _is_page_note(r)]
+    ask = (f"Write the rows of column \"{col}\" of {t['table']} on this page: one row for every data line of the "
+           f"table ({t['lines']} lines), in the order printed, each value exactly as printed, and a row for a "
+           f"printed average or selected value of the column.{_place_words(t, col)} `location` names the table, the "
+           f"line and the column. Only this column. Then {END}.")
+    if warn:
+        ask = warn + "\n\n" + ask
+    if sign_rules and MINUS_HEADING.match(col):
+        ask += f"\n\nThis heading carries a minus. The project's rules on it:\n\n{sign_rules}"
+    got, _, _ = _read_page(model, [*base, {"role": "user", "content": ask}], max_parts)
+    return [r for r in got if not _is_figure(r) and not _is_misprint(r) and not _is_page_note(r)]
+
+
+def _numbers(rows: list[dict]) -> list[str]:
+    return sorted(_value(r).replace(" ", "") for r in rows)
+
+
+def _twin_column(col: str, by_col: dict[str, list[dict]]) -> str | None:
+    """Another column read with the same values (three or more), or None."""
+    mine = _numbers(by_col[col])
+    if len(mine) < 3:
+        return None
+    return next((other for other, rows in by_col.items() if other != col and _numbers(rows) == mine), None)
 
 
 def _read_text(model: Model, base: list[dict], max_parts: int) -> list[dict]:
@@ -400,7 +540,9 @@ def _read_text(model: Model, base: list[dict], max_parts: int) -> list[dict]:
     energies)."""
     ask = ("Now only the running text of this page: the paragraphs, footnotes and equations, not the tables. Write a row "
            "for every value there that this protocol keeps (measured, derived, selected or cited), also a value already "
-           "given in a table when the text states it again with its own words or a different number of digits. "
+           "given in a table when the text states it again with its own words or a different number of digits. Go "
+           "paragraph by paragraph to the end of each one. A value printed with ~, <, > or about, a value cited from "
+           "another work, and a value used only in a calculation are values too. "
            f"`location` names the column of text. Then {END}. Text with no such value gets {END} alone.")
     got, _, _ = _read_page(model, [*base, {"role": "user", "content": ask}], max_parts)
     return [r for r in got if not _is_figure(r) and not _is_misprint(r) and not _is_page_note(r)]
@@ -437,38 +579,119 @@ def _figure_view(pk: pj.Packet, page: int, box: list, zoom: float) -> tuple[list
     return clip, used, png, pix.width, pix.height
 
 
-def _read_figure(model: Model, page_base: list[dict], pk: pj.Packet, page: int, rec: dict,
-                 zoom: float = 4.0) -> tuple[list[dict], str]:
-    """Rows of one figure: the model gives ticks, markers and the labels of each series; values come from digitise."""
-    fig = str(rec.get("figure_to_read", "the figure"))
+def _tick_position(p, axis: int) -> float:
+    """A tick's place along its axis. Some models give the tick as the whole point [x, y]; the axis picks the part."""
+    if isinstance(p, (list, tuple)) and len(p) == 2:
+        p = p[axis]
+    return float(p)
+
+
+def _keep_figure_answer(pk: pj.Packet, page: int, fig: str, why: str, text: str) -> None:
+    # The model's own answer, so a figure that gave no values can be diagnosed afterwards.
+    with (pk.folder / "figure_answers.jsonl").open("a", encoding="utf-8") as f:
+        f.write(json.dumps({"page": page, "figure": fig, "why": why, "answer": text[:20000]}, ensure_ascii=False) + "\n")
+
+
+def _points(at) -> list:
+    """One marker [x, y], or a series' markers [[x, y], ...]: models give both."""
+    return [a for a in at] if at and isinstance(at[0], (list, tuple)) else [at]
+
+
+def _panels(model: Model, png: str, fig: str) -> list[tuple[str, list[float]]]:
+    """The separate plots of a figure, each with its box in 0 to 1000 of the figure image; [] when the answer is unusable."""
+    image = {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{png}"}}
+    ask = (f"This is {fig}. Does it hold several separate plots, each with its own axes? Answer one JSON object: "
+           '{"panels": [{"panel": "<its label as printed, or a few words naming it>", "box": [x0, y0, x1, y1]}]}, '
+           "each box enclosing one plot with its axes and tick labels, in 0 to 1000 of this image width (x) and height "
+           "(y) from the top left. A figure of one plot gives one panel.")
+    text, _ = model.ask([{"role": "system", "content": FIGURE_SYSTEM},
+                         {"role": "user", "content": [image, {"type": "text", "text": ask}]}])
+    got = _json_object(text) or {}
+    out = []
+    for i, pnl in enumerate(got.get("panels") or [], 1):
+        try:
+            box = [float(v) for v in pnl["box"]]
+        except (KeyError, TypeError, ValueError):
+            return []
+        if len(box) != 4 or not (0 <= box[0] < box[2] <= 1000 and 0 <= box[1] < box[3] <= 1000):
+            return []
+        out.append((str(pnl.get("panel") or f"panel {i}").strip(), box))
+    return out
+
+
+def _page_box(clip: list[float], box: list[float]) -> list[float]:
+    """A box in 0 to 1000 of a figure image, as 0 to 1000 of the page."""
+    w, h = clip[2] - clip[0], clip[3] - clip[1]
+    return [1000 * (clip[0] + box[0] / 1000 * w), 1000 * (clip[1] + box[1] / 1000 * h),
+            1000 * (clip[0] + box[2] / 1000 * w), 1000 * (clip[1] + box[3] / 1000 * h)]
+
+
+def _read_plot(model: Model, pk: pj.Packet, page: int, fig: str, box, zoom: float,
+               panel: str = "") -> tuple[dict[str, list], str]:
+    """The digitised series of one plot: the model gives ticks and markers, the program the values."""
     try:
-        clip, used, png, w, h = _figure_view(pk, page, rec.get("box") or [], zoom)
+        clip, used, png, w, h = _figure_view(pk, page, box or [], zoom)
     except (ValueError, TypeError, pj.ProjectError) as e:
-        return [], f"no usable box: {e}"
+        return {}, f"no usable box: {e}"
     pj.record_view(pk, page, used, clip, False)
     image = {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{png}"}}
-    ask = (f"This is {fig} of page {page} of the paper {pk.paper_list['file'][:-4]} ({pk.paper_list['ledger_id']}). "
+    what = f"the panel \"{panel}\" of {fig}" if panel else fig
+    ask = (f"This is {what} of page {page} of the paper {pk.paper_list['file'][:-4]} ({pk.paper_list['ledger_id']}). "
            "Give two labelled ticks of each axis and the position of every data marker of the series this protocol "
            'keeps, as one JSON object: {"figure", "x_axis": [[x, tick value], [x, tick value]], "y_axis": [[y, tick '
            'value], [y, tick value]], "log_x", "log_y", "points": [{"series": <as the legend names it>, "at": [x, y]}]}. '
-           "Positions are 0 to 1000 of the image width (x) and height (y), from the top left.")
+           "Positions are 0 to 1000 of the image width (x) and height (y), from the top left. Give only markers you "
+           "can see, each at the place where it is drawn. Never fill in an even spacing, a trend or a series you "
+           'cannot see; a marker you cannot place is left out, and with no visible markers "points" is [].')
     text, _ = model.ask([{"role": "system", "content": FIGURE_SYSTEM},
                          {"role": "user", "content": [image, {"type": "text", "text": ask}]}])
     cal = _json_object(text)
     if not cal or not cal.get("points"):
-        return [], "no axes or markers in the answer"
+        _keep_figure_answer(pk, page, fig, f"no axes or markers in the answer{' (' + panel + ')' if panel else ''}", text)
+        return {}, "no axes or markers in the answer"
     px = lambda v: v * w / 1000  # noqa: E731
     py = lambda v: v * h / 1000  # noqa: E731
     try:
-        xa = [[px(float(p)), float(v)] for p, v in cal["x_axis"]]
-        ya = [[py(float(p)), float(v)] for p, v in cal["y_axis"]]
+        xa = [[px(_tick_position(p, 0)), float(v)] for p, v in cal["x_axis"]]
+        ya = [[py(_tick_position(p, 1)), float(v)] for p, v in cal["y_axis"]]
         series = {}
         for pt in cal["points"]:
-            series.setdefault(str(pt.get("series", "series")), []).append([px(float(pt["at"][0])), py(float(pt["at"][1]))])
+            name = str(pt.get("series", "series"))
+            name = f"{panel}: {name}" if panel else name
+            for a in _points(pt["at"]):
+                series.setdefault(name, []).append([px(float(a[0])), py(float(a[1]))])
         read = {s: fg.digitise(page, used, clip, xa, ya, pts, bool(cal.get("log_x")), bool(cal.get("log_y")),
                                figure=fig) for s, pts in series.items()}
     except (KeyError, TypeError, ValueError, IndexError) as e:
-        return [], f"axes or markers not usable: {e}"
+        _keep_figure_answer(pk, page, fig, f"axes or markers not usable: {e}", text)
+        return {}, f"axes or markers not usable: {e}"
+    return read, ""
+
+
+def _read_figure(model: Model, page_base: list[dict], pk: pj.Packet, page: int, rec: dict,
+                 zoom: float = 4.0, split_panels: bool = False) -> tuple[list[dict], str]:
+    """Rows of one figure: the model gives ticks, markers and the labels of each series; values come from digitise.
+    With split_panels a figure of several plots is read one plot at a time, each closer up: asked for sixty markers in
+    ten small panels at once, a model gave evenly spaced positions that no panel shows."""
+    fig = str(rec.get("figure_to_read", "the figure"))
+    plots = [("", rec.get("box"), zoom)]
+    if split_panels:
+        try:
+            clip, used, png, _, _ = _figure_view(pk, page, rec.get("box") or [], zoom)
+        except (ValueError, TypeError, pj.ProjectError) as e:
+            return [], f"no usable box: {e}"
+        pj.record_view(pk, page, used, clip, False)
+        panels = _panels(model, png, fig)
+        if len(panels) > 1:
+            plots = [(name, _page_box(clip, box), zoom * 1.5) for name, box in panels]
+    read, why = {}, []
+    for panel, box, z in plots:
+        got, note = _read_plot(model, pk, page, fig, box, z, panel)
+        read.update(got)
+        if note:
+            why.append(note)
+    if not read:
+        return [], "; ".join(dict.fromkeys(why)) or "no axes or markers in the answer"
     # The labels of each series, asked once, in the page's own conversation so the protocol and the page are known.
     listing = "\n".join(f"- {s}: {len(v)} markers" for s, v in read.items())
     ask = (f"The program read these series off {fig}:\n{listing}\n\nFor each series write one JSON object on its own "
@@ -496,6 +719,48 @@ def _read_figure(model: Model, page_base: list[dict], pk: pj.Packet, page: int, 
                        image_checked=f"p.{page}")
             rows.append(row)
     return rows, f"{len(rows)} values from {len(read)} series"
+
+
+NOT_A_VALUE = {"", "not printed", "not stated", "not given", "n/a", "na", "none", "-", "\u2013", "\u2014", "..."}
+
+
+def _split_non_values(rows: list[dict]) -> tuple[list[dict], list[dict]]:
+    """Reader rows kept and set aside: a row whose value is a blank, a word for a blank, or the name of the material or
+    phase it belongs to is no value. A word the rules allow as a value ("zero", "two runs") stays.
+    Scout notes carry only value_printed and are never set aside here."""
+    keep, out = [], []
+    for r in rows:
+        if "value" not in r:
+            keep.append(r)
+            continue
+        v = str(r.get("value", "")).strip()
+        names = {str(x).strip().lower() for x in [*(r.get("phases") or []), r.get("material", "")] if x}
+        # A single letter is a footnote mark standing in an empty cell.
+        blank = (v.lower() in NOT_A_VALUE or v.lower() in names or re.fullmatch(r"[A-Za-z]", v)
+                 or str(r.get("quantity", "")).strip().lower() in {"material", "phase", "sample"})
+        (out if blank else keep).append(r)
+    return keep, out
+
+
+CAPTION = re.compile(r"(?m)^\s*(?:Figure|FIGURE|Fig\.)\s*(\d+)\s*[.:]")
+
+
+def _captions(text: str) -> list[str]:
+    return list(dict.fromkeys(CAPTION.findall(text)))
+
+
+def _figure_number(name) -> str:
+    m = re.search(r"\d+", str(name or ""))
+    return m.group(0) if m else ""
+
+
+def _figure_record(model: Model, base: list[dict], n: str, page: int, max_parts: int) -> list[dict]:
+    ask = (f"The text layer of this page prints the caption of Figure {n}, and you wrote no figure record for it. Write "
+           f"its figure record now, one JSON object as described under Figures. If it shows no value of a property this "
+           f"protocol keeps (a micrograph, a structure drawing, a spectrum, a sketch), write the record with \"data\": "
+           f"\"none\". Then {END}.")
+    got, _, _ = _read_page(model, [*base, {"role": "user", "content": ask}], max_parts)
+    return [r for r in got if _is_figure(r) and _figure_number(r.get("figure_to_read")) == n]
 
 
 def _place(r: dict) -> tuple[str, str] | None:
@@ -532,7 +797,8 @@ def _drop_repeats(rows: list[dict]) -> tuple[list[dict], list[dict]]:
     seen, out, dropped = set(), [], []
     for r in rows:
         key = _place(r) or (re.sub(r"\s+", " ", str(r.get("location", ""))).strip().lower(),
-                            str(r.get("value", "")).replace(" ", ""), str(r.get("quantity", "")).strip().lower())
+                            _value(r).replace(" ", ""),
+                            str(r.get("quantity", r.get("property", ""))).strip().lower())
         if key in seen:
             dropped.append(r)
         else:
@@ -541,11 +807,265 @@ def _drop_repeats(rows: list[dict]) -> tuple[list[dict], list[dict]]:
     return out, dropped
 
 
+PRINTED_NUMBER = re.compile(r"\d[\d.,:]*(?:\s*(?:[-\u2013\u2014]|to|and)\s*\d[\d.,]*)?")
+
+
+def _compact(s: str) -> str:
+    """Text without blanks, hyphens and ligatures, so a quote matches the text layer across line breaks."""
+    return re.sub(r"[\s\-\u00ad\u2010]", "", unicodedata.normalize("NFKC", s))
+
+
+def _spot(r: dict, page: str) -> tuple[int, str] | None:
+    """Where on the page (already compact) a text row's number is printed. None when that is not certain: the quote or
+    the number in it is not found exactly once."""
+    if re.search(r"(?i)\b(?:table|fig)", str(r.get("location", ""))):
+        return None
+    number = PRINTED_NUMBER.search(str(r.get("value_printed", "")))
+    quote = _compact(str(r.get("quote", "")))
+    if not number or not quote or page.count(quote) != 1:
+        return None
+    digits = _compact(number.group(0)).rstrip(".,:")
+    at = [m.start() for m in re.finditer(rf"(?<![\d.]){re.escape(digits)}(?!\d|[.:]\d)", quote)]
+    return (page.index(quote) + at[0], digits) if len(at) == 1 else None
+
+
+def _same_material(a: dict, b: dict) -> bool:
+    """Whether two rows name one phase, whatever sample code stands beside it. Nano and bulk of one phase are two."""
+    def names(r):
+        for p in r.get("phases") or [r.get("material", "")]:
+            p = re.sub(r"\([^)]*\)", "", str(p)).lower()
+            size = {w for w in ("nano", "bulk") if w in p}
+            yield re.sub(r"\bnano\w*|\bbulk\b|[\s\-]", "", p), size
+    return any(x and x == y and (s == t or not s or not t) for x, s in names(a) for y, t in names(b))
+
+
+def _same_entry(a: dict, b: dict) -> bool:
+    def plain(r, k):
+        return re.sub(r"[\s^]", "", str(r.get(k, ""))).lower()
+    conditions = [set(re.findall(r"\d+(?:\.\d+)?", str(r.get("conditions", "")))) for r in (a, b)]
+    return (_same_material(a, b) and plain(a, "property_code") == plain(b, "property_code")
+            and plain(a, "value_type") == plain(b, "value_type") and plain(a, "unit") == plain(b, "unit")
+            and (not all(conditions) or bool(conditions[0] & conditions[1])))
+
+
+def _drop_same_spot(rows: list[dict], page_text: str) -> tuple[list[dict], list[dict]]:
+    """Text rows that give one printed number of the page twice for the same material, kept once. The free pass and the
+    text pass name a place in their own words ("Sec. 3.4", "paragraph 4"), so the place is found on the page itself.
+    One number given for two phases, or under two conditions, is two entries and stays."""
+    page = _compact(page_text)
+    out, dropped, held = [], [], {}
+    for r in rows:
+        spot = _spot(r, page)
+        twin = next((i for i in held.get(spot, []) if _same_entry(out[i], r)), None) if spot else None
+        if twin is None:
+            if spot:
+                held.setdefault(spot, []).append(len(out))
+            out.append(r)
+            continue
+
+        def as_printed(x):
+            return all(d in str(x.get("value_printed", "")) for d in re.findall(r"\d+(?:\.\d+)?", _value(x)))
+        # A value turned into something else (50:50 written as 0.5) gives way to the copy that kept the digits.
+        if as_printed(r) and not as_printed(out[twin]):
+            out[twin], r = r, out[twin]
+        dropped.append(r)
+    return out, dropped
+
+
+LIMIT_SIGNS = {"<": "<", "\u2264": "<=", "\u2266": "<=", "\u2a7d": "<=", "\u2272": "<=", "<=": "<=",
+               ">": ">", "\u2265": ">=", "\u2267": ">=", "\u2a7e": ">=", "\u2273": ">=", ">=": ">="}
+LIMIT_WORDS = [(r"(?:at least|(?:no|not) (?:less|lower|smaller) than)", ">="),
+               (r"(?:at most|(?:no|not) (?:more|higher|larger|greater) than)", "<="),
+               (r"(?:below|under|(?:less|lower|smaller|fewer) tha[nt])", "<"),
+               (r"(?:above|over|exceed(?:s|ed|ing)?|(?:more|higher|larger|greater) than)", ">")]
+SIGN = "|".join(re.escape(s) for s in sorted(LIMIT_SIGNS, key=len, reverse=True))
+BARE_NUMBER = re.compile(r"[-\u2212]?\d+(?:\.\d+)?")
+# What a text layer leaves of a sign it has no code for.
+UNREADABLE = "[\x00-\x08\x0e-\x1f\ufffd\ue000-\uf8ff]"
+
+
+def _number_pattern(value: str) -> str:
+    return rf"([-\u2212\u2013]?)\s*{re.escape(value.lstrip('-' + chr(0x2212)))}(?![\d]|\.\d|\s*(?:to|[-\u2013])\s*\d)"
+
+
+def _limit_sign(r: dict) -> tuple[str, bool] | None:
+    """The limit printed before a row's number ("< 20", "at least 216") and whether that number is negative."""
+    value = _value(r).strip()
+    # A value written with its limit in it ("below 923", "\u2264 9") gets the one form the key uses.
+    if m := re.fullmatch(rf"({SIGN})\s*({BARE_NUMBER.pattern})", value):
+        return LIMIT_SIGNS[m.group(1)], m.group(2).startswith(("-", "\u2212"))
+    for words, sign in LIMIT_WORDS:
+        if m := re.fullmatch(rf"(?i){words}\s+({BARE_NUMBER.pattern})", value):
+            return sign, m.group(1).startswith(("-", "\u2212"))
+    if not BARE_NUMBER.fullmatch(value):
+        return None
+    number, printed, quote = _number_pattern(value), str(r.get("value_printed", "")), str(r.get("quote", ""))
+    if m := re.match(rf"\s*({SIGN})\s*{number}", printed):
+        return LIMIT_SIGNS[m.group(1)], bool(m.group(2))
+    for words, sign in LIMIT_WORDS:
+        if m := re.match(rf"(?i)\s*{words}\s+{number}", printed):
+            return sign, bool(m.group(1))
+    # Only the sign itself counts in a quote: words there ("forms below 12.2 mol.%") can belong to the quantity.
+    found = re.findall(rf"(?<![\d.]){number}", quote)
+    m = re.search(rf"({SIGN})\s*{number}", quote)
+    if m and len(found) == 1 and not re.search(rf"\d\s*(?:{SIGN})\s*\w+\s*(?:{SIGN})\s*{number}", quote):
+        return LIMIT_SIGNS[m.group(1)], bool(m.group(2))
+    return None
+
+
+def _keep_limits(rows: list[dict]) -> int:
+    """Put a printed limit back on values written without it: "< 20" is not 20, and not -20. Returns how many."""
+    n = 0
+    for r in rows:
+        got = _limit_sign(r)
+        if got:
+            sign, negative = got
+            digits = BARE_NUMBER.search(_value(r)).group(0).lstrip("-\u2212")
+            new = f"{sign}{'-' if negative else ''}{digits}"
+            if new != _value(r).strip():
+                r["value" if "value" in r else "value_printed"] = new
+                n += 1
+    return n
+
+
+def _ask_signs(model: Model, base: list[dict], rows: list[dict]) -> dict:
+    """Where the text layer holds an unreadable character before a number, ask what the page image prints there. Only a
+    limit is written into the value. A minus the reader did not write is reported, never set."""
+    unsure = []
+    for r in rows:
+        value = _value(r).strip()
+        if re.fullmatch(r"\d+(?:\.\d+)?", value):
+            for s in (str(r.get("value_printed", "")), str(r.get("quote", ""))):
+                if m := re.search(rf"{UNREADABLE}\s*{re.escape(value)}(?![\d]|\.\d)", s):
+                    # The quote shows the model where to look; the character itself is shown as [?].
+                    words = str(r.get("quote", "")) or s
+                    unsure.append((r, re.sub(rf"{UNREADABLE}(?=\s*{re.escape(value)}(?![\d]|\.\d))", "[?]", words), value))
+                    break
+    if not unsure:
+        return {}
+    listing = "\n".join(f"{n}: number {v} in: {re.sub(UNREADABLE, ' ', q)}" for n, (_, q, v) in enumerate(unsure, 1))
+    ask = ("The text layer of this page holds an unreadable character, shown as [?], right before these numbers:\n\n"
+           f"{listing}\n\nFind each one on the page image and read the character printed there. Write one JSON object "
+           'per line, {"n": 1, "sign": "<"}, where sign is the character as printed: <, \u2264, >, \u2265, \u2212, ~, '
+           f'\u00b1, or "none" when nothing is printed there. Then {END}.')
+    text, _ = model.ask([*base, {"role": "user", "content": ask}])
+    limits, minus = 0, []
+    for a in parse_reply(text)[0]:
+        n, sign = a.get("n"), str(a.get("sign", "")).strip()
+        if not isinstance(n, int) or not 1 <= n <= len(unsure):
+            continue
+        r, _, value = unsure[n - 1]
+        if sign in LIMIT_SIGNS:
+            r["value" if "value" in r else "value_printed"] = LIMIT_SIGNS[sign] + value
+            limits += 1
+        elif sign in ("-", "\u2212", "\u2013"):
+            minus.append(f"{r.get('location', '')}: {value}")
+    return {"asked": len(unsure), "limits": limits, "minus_to_check": minus}
+
+
+# Old math fonts (Mathematical Pi and its Universal and Advent copies) print operators from digit codes and carry no map
+# back to the real character, so the text layer shows "20.043" for -0.043, "Å21" for Å^-1 and "6" for the plus-minus
+# sign. Each code here was read off the page images of the review papers (Christensen, Lazzeri, McHale, Radha, Ricca).
+_MATH_PI = {"1": "+", "2": "\u2212", "3": "\u00d7", "5": "=", "6": "\u00b1"}
+SYMBOL_DIGITS = {"MathematicalPi-One": _MATH_PI, "Universal-GreekwithMathPi": _MATH_PI, "AdvMPi-One": _MATH_PI,
+                 "AdvEls-ent5": {"1": "\u00b0"}, "AdvEls-ent8": {"7": "\u00b1"}}
+# Advent subset fonts are named by a hash and hold real digits in some papers (Piskorz 2011), so only a "2" set apart
+# from a number in the text font is read as a minus (Ricca's Table 1).
+ADVENT_SUBSET = re.compile(r"AdvP[0-9A-F]{4,}$")
+
+
+def _font_signs(pdf: Path, page: int) -> tuple[dict[str, str], set[str]]:
+    """Words of the text layer that hold a symbol font's digit, each with what the page prints, and the words that
+    stand for themselves (a real "20.043" elsewhere on the page is left alone)."""
+    found: dict[str, str] = {}
+    plain: set[str] = set()
+    with pymupdf.open(pdf) as doc:
+        if not 1 <= page <= doc.page_count:
+            return found, plain
+        blocks = doc[page - 1].get_text("rawdict")["blocks"]
+    for b in blocks:
+        for line in b.get("lines", []):
+            chars = [(c["c"], s["font"].split("+")[-1]) for s in line["spans"] for c in s["chars"]]
+            true = []
+            for i, (c, font) in enumerate(chars):
+                t = SYMBOL_DIGITS.get(font, {}).get(c, c)
+                if t == c == "2" and ADVENT_SUBSET.search(font) and i + 1 < len(chars) and chars[i + 1][1] != font \
+                        and (chars[i + 1][0].isdigit() or chars[i + 1][0] == "."):
+                    t = "\u2212"
+                true.append(t)
+            for raw, printed in zip("".join(c for c, _ in chars).split(), "".join(true).split(), strict=True):
+                if raw == printed:
+                    plain.add(raw)
+                elif found.setdefault(raw, printed) != printed:
+                    found[raw] = ""  # the same word stands for two things on this page
+    return found, plain
+
+
+def _true_signs(rows: list[dict], found: dict[str, str], plain: set[str]) -> list[str]:
+    """Put back the sign a symbol font hides in a value copied from the text layer, from the font itself."""
+    by_number = {}
+    for raw, printed in found.items():
+        if m := re.fullmatch(r"([\u2212+])(\d[\d.,]*)", printed):
+            by_number.setdefault(m.group(2), []).append(raw)
+    fixed = []
+    for r in rows:
+        value, quote = _value(r).strip(), str(r.get("quote", ""))
+        raw = value if value in found else None
+        if raw is None:
+            # the reader dropped the digit that stands for the sign: "0.043" from "20.043"
+            hits = [w for w in by_number.get(value, []) if w in quote]
+            raw = hits[0] if len(hits) == 1 else None
+        if raw is None or raw in plain or raw not in quote:
+            continue
+        m = re.fullmatch(r"([\u2212+]?)(\d[\d.,]*)(?:\u00b1(\d[\d.,]*))?", found[raw])
+        if not m:
+            continue
+        sign, number, spread = m.groups()
+        r["value"] = {"\u2212": "-", "+": "+"}.get(sign, "") + number
+        if str(r.get("value_printed", "")).strip() in (raw, value, ""):
+            r["value_printed"] = sign + number
+        if spread:
+            r["uncertainty"] = f"+/- {spread}"
+            r["uncertainty_printed"] = "\u00b1" + spread
+        fixed.append(f"{r.get('location', '')}: {raw} -> {found[raw]}")
+    return fixed
+
+
+def _set_written_signs(pk: pj.Packet, first_line: int, page: int) -> list[str]:
+    """The same for the rows of this page once written, so a corrected row cannot bring the hidden digit back."""
+    found, plain = _font_signs(pk.pdf, page)
+    if not found:
+        return []
+    lines = [x for x in pk.output.read_text(encoding="utf-8").splitlines() if x.strip()]
+    replace, fixed = [], []
+    for n in range(first_line, len(lines) + 1):
+        r = json.loads(lines[n - 1])
+        if got := _true_signs([r], found, plain):
+            replace.append({"line": n, "row": r})
+            fixed += got
+    if replace:
+        pj.fix_lines(pk, replace, [])
+    return fixed
+
+
+def _keep_written_limits(pk: pj.Packet, first_line: int) -> int:
+    """The same for rows already written: a corrected row can come back without its sign."""
+    lines = [x for x in pk.output.read_text(encoding="utf-8").splitlines() if x.strip()]
+    replace = []
+    for n in range(first_line, len(lines) + 1):
+        r = json.loads(lines[n - 1])
+        if _keep_limits([r]):
+            replace.append({"line": n, "row": r})
+    if replace:
+        pj.fix_lines(pk, replace, [])
+    return len(replace)
+
+
 def _new_values(have: list[dict], more: list[dict]) -> list[dict]:
     """Rows of `more` whose value the rows in `have` do not already hold as often, counted per table and value."""
     def key(r):
         table = re.search(r"Table\s+[\w.]+?(?=[,;\s]|$)", str(r.get("location", "")))
-        return (table.group(0) if table else "", str(r.get("value", "")).replace(" ", ""))
+        return (table.group(0) if table else "", _value(r).replace(" ", ""))
     left = {}
     for r in have:
         left[key(r)] = left.get(key(r), 0) + 1
@@ -557,6 +1077,11 @@ def _new_values(have: list[dict], more: list[dict]) -> list[dict]:
         else:
             out.append(r)
     return out
+
+
+def _value(r: dict) -> str:
+    """A reader's row holds `value`; a scout's note holds the value as printed."""
+    return str(r.get("value", r.get("value_printed", "")))
 
 
 def _is_misprint(r: dict) -> bool:
@@ -637,7 +1162,8 @@ VARIANTS = {"A": {"zoom": 2.0, "tables_first": False, "temperature": 0.0, "seed"
 
 def read_job(folder: Path, model: Model, zoom: float | None = None, fix_rounds: int = 2, max_parts: int = 30,
              whole_text: bool = True, complete: bool = True, by_column: bool = True,
-             read_figures: str = "easy", variant: str | None = None) -> dict:
+             read_figures: str = "easy", variant: str | None = None, text_every_page: bool = False,
+             figures_from_captions: bool = False, split_panels: bool = False) -> dict:
     """Read every page of a job that has not been read yet. Safe to run again after a job was cut off. The variant
     follows the job's reader (B for reader B, A otherwise) unless given."""
     pk = open_job(folder)
@@ -676,7 +1202,8 @@ def read_job(folder: Path, model: Model, zoom: float | None = None, fix_rounds: 
 
         if how["tables_first"]:
             tables = _on_page(attempt(lambda: _tables(model, base), []), pj.page_text(pk, page)) if by_column else []
-            got = attempt(lambda: _read_tables(model, base, tables, max_parts, pk.folder), []) if tables else []
+            got = attempt(lambda: _read_tables(model, base, tables, max_parts, pk.folder, pj.page_text(pk, page)),
+                          []) if tables else []
             free, bad, closed = attempt(lambda: _read_page(model, base, max_parts), ([], [], False))
             got += _new_values(got, free) if tables else free
         else:
@@ -685,18 +1212,25 @@ def read_job(folder: Path, model: Model, zoom: float | None = None, fix_rounds: 
             if tables:
                 # Both passes count: the model's list of columns can be wrong, so the column pass only adds what the
                 # free pass did not write. A value printed twice in a table stays twice.
-                got += _new_values(got, attempt(lambda: _read_tables(model, base, tables, max_parts, pk.folder), []))
-        if tables:
+                got += _new_values(got, attempt(lambda: _read_tables(model, base, tables, max_parts, pk.folder,
+                                                                     pj.page_text(pk, page)), []))
+        if tables or text_every_page:
             got += _new_values(got, attempt(lambda: _read_text(model, base, max_parts), []))
         extra = attempt(lambda: _complete_page(model, base, [r for r in got if not _is_figure(r)
                                                              and not _is_page_note(r)], max_parts),
                         []) if complete else []
+        if figures_from_captions:
+            named = {_figure_number(r.get("figure_to_read")) for r in got + extra if _is_figure(r)}
+            for n in _captions(pj.page_text(pk, page)):
+                if n not in named:
+                    extra += attempt(lambda n=n: _figure_record(model, base, n, page, max_parts), [])
         figure_notes = {}
         for f in [r for r in got + extra if _is_figure(r)]:
             wanted = read_figures == "all" or (read_figures == "easy" and f.get("difficulty") == "easy")
             if wanted and f.get("data") == "measured":
                 try:
-                    frows, figure_notes[str(f.get("figure_to_read"))] = _read_figure(model, base, pk, page, f)
+                    frows, figure_notes[str(f.get("figure_to_read"))] = _read_figure(model, base, pk, page, f,
+                                                                                      split_panels=split_panels)
                 except (urllib.error.HTTPError, Refused) as e:
                     # The figure stays flagged for a reader agent; the rest of the paper goes on.
                     why = e.code if isinstance(e, urllib.error.HTTPError) else str(e)[:300]
@@ -710,10 +1244,18 @@ def read_job(folder: Path, model: Model, zoom: float | None = None, fix_rounds: 
             with (pk.folder / "page_notes.jsonl").open("a", encoding="utf-8") as f:
                 f.write(json.dumps({**notes[-1], "page_seen": page}, ensure_ascii=False) + "\n")
         got = [r for r in got + extra if not _is_page_note(r)
-               and (_is_figure(r) or _is_misprint(r) or "quantity" in r or "value" in r)]
+               and (_is_figure(r) or _is_misprint(r) or "quantity" in r or "value" in r or "value_printed" in r)]
         figures = list({str(r.get("figure_to_read")): r for r in got if _is_figure(r)}.values())
         misprints = [r for r in got if _is_misprint(r) and not _is_figure(r)]
         rows, repeats = _drop_repeats([r for r in got if not _is_misprint(r) and not _is_figure(r)])
+        rows, not_values = _split_non_values(rows)
+        limits = _keep_limits(rows)
+        signs = attempt(lambda: _ask_signs(model, base, rows), {})
+        rows, same_spot = _drop_same_spot(rows, pj.page_text(pk, page))
+        repeats += same_spot
+        if not_values:
+            with (pk.folder / "not_values.jsonl").open("a", encoding="utf-8") as f:
+                f.writelines(json.dumps({**r, "page_seen": page}, ensure_ascii=False) + "\n" for r in not_values)
         if repeats:
             with (pk.folder / "repeats_dropped.jsonl").open("a", encoding="utf-8") as f:
                 f.writelines(json.dumps({**r, "page_seen": page}, ensure_ascii=False) + "\n" for r in repeats)
@@ -732,6 +1274,10 @@ def read_job(folder: Path, model: Model, zoom: float | None = None, fix_rounds: 
         left = attempt(lambda: _fix_page(model, pk, base, before + 1, fix_rounds), None) if rows else 0
         if left is None:
             left = len(_page_errors(pk, before + 1))
+        font_signs = []
+        if rows:
+            limits += _keep_written_limits(pk, before + 1)
+            font_signs = _set_written_signs(pk, before + 1, page)
         moved = _move_off_page(pk, before + 1, page) if rows else 0
         left -= moved
         log["pages"][str(page)] = {"rows": len(rows), "page_note": bool(notes), "tables": tables,
@@ -740,6 +1286,9 @@ def read_job(folder: Path, model: Model, zoom: float | None = None, fix_rounds: 
                                    "misprints": len(misprints),
                                    "figures": len(figures), "not_json": bad,
                                    "closed": closed, "errors_left": left, "off_page": moved, "refused": refused,
+                                   "not_values": len(not_values),
+                                   "limits_put_back": limits, "unreadable_signs": signs, "signs_from_font": font_signs,
+                                   "repeats": len(repeats),
                                    "seconds": round(time.time() - start, 1)}
         log["usage"] = {k: log.get("usage", {}).get(k, 0) + v for k, v in model.usage.items()}
         model.usage = dict.fromkeys(model.usage, 0)
@@ -774,13 +1323,31 @@ def main(argv: list[str] | None = None) -> int:
                       help="leave the whole paper's text layer out of the system prompt, for a model with a short context")
     read.add_argument("--read-figures", choices=["none", "easy", "all"], default="easy",
                       help="which named figures the model reads itself (the rest stay flagged for a reader agent)")
+    read.add_argument("--chat-template-kwargs", type=json.loads, default=None,
+                      help='JSON passed to the chat template with every request, e.g. \'{"reasoning_effort": "medium"}\'')
+    read.add_argument("--retry-template-kwargs", type=json.loads, default=None,
+                      help="JSON to ask again with when an answer was all thinking and no text")
+    read.add_argument("--temperature", type=float, help="sampling temperature (default by variant: A 0.0, B 0.3)")
+    read.add_argument("--seed", type=int, help="sampling seed, needed with --temperature")
+    read.add_argument("--text-every-page", action="store_true",
+                      help="ask for the running text on its own on every page, not only on pages with a table")
+    read.add_argument("--figures-from-captions", action="store_true",
+                      help="ask for a figure record for every figure caption on a page the reading gave none for")
+    read.add_argument("--split-panels", action="store_true",
+                      help="read a figure of several plots one panel at a time, each at a higher zoom")
     args = ap.parse_args(argv)
     try:
         if args.cmd == "job":
             print(make_job(pj.Extraction(args.project), args.paper, args.reader, args.to, args.profile, args.rules))
         else:
-            out = read_job(args.folder, Model(args.url, args.model, args.max_tokens), args.zoom, args.fix_rounds,
-                           whole_text=not args.no_whole_text, read_figures=args.read_figures, variant=args.variant)
+            if (args.temperature is None) != (args.seed is None):
+                raise pj.ProjectError("--temperature and --seed go together")
+            model = Model(args.url, args.model, args.max_tokens, args.temperature or 0.0, seed=args.seed,
+                          template_kwargs=args.chat_template_kwargs, retry_kwargs=args.retry_template_kwargs)
+            out = read_job(args.folder, model, args.zoom, args.fix_rounds,
+                           whole_text=not args.no_whole_text, read_figures=args.read_figures, variant=args.variant,
+                           text_every_page=args.text_every_page, figures_from_captions=args.figures_from_captions,
+                           split_panels=args.split_panels)
             print(json.dumps(out, indent=1))
     except pj.ProjectError as e:
         print(f"error: {e}", file=sys.stderr)

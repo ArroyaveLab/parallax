@@ -60,6 +60,7 @@ are written, with `property_code` `NONE`:
 | `entropy` | an entropy increment S(T) - S(T~ref~) printed relative to a reference temperature, never an absolute entropy (that is `SM`) |
 | `heat_capacity` | a mean specific heat over a range, (H(T) - H(T~ref~))/(T - T~ref~), never a true heat capacity at one temperature (that is `CPM`) |
 | `gibbs_energy` | a Gibbs energy of a reaction other than formation from the elements (a vaporization, decomposition, exchange or redox reaction), and an equilibrium constant of any reaction (K, K~p~, log K) as printed, each at the temperature the page gives |
+| `surface_energetics` | the surface and interface energetics of a nanocrystalline or high-surface-area phase: a surface energy or surface enthalpy (anhydrous or hydrated surface), an interface or grain-boundary energy or enthalpy, the excess enthalpy of the nanophase over its bulk, a surface free energy, a surface entropy or temperature coefficient of a surface energy, a surface stress or a surface tension, an enthalpy of water adsorption (integral or differential, with the coverage it holds at), an enthalpy of immersion, the size or surface area at which two polymorphs cross in stability, and the surface area, interface area, particle or crystallite size, water content and contact or dihedral angle the paper derives one of these from, each with `value_type` `measured` or `calculated`, never `sample`; a band-edge or other electronic energy is not one |
 
 `quantity` says in words what it is and of which reaction; `state.reaction.printed` holds the reaction as printed
 when the page prints one. The temperature, the solvent and the calorimeter go in `state`, `conditions` and `method`
@@ -223,7 +224,10 @@ doubtful entry is seen by the reviewer; a value left out is seen by nobody.
   `miscibility_gap`, `lattice_parameter`, `enthalpy_of_formation` (formation, mixing, reaction and combustion enthalpies), `solution_enthalpy` (solution and
   drop solution enthalpies),
   `enthalpy_increment`, `heat_capacity`, `entropy`, `gibbs_energy`, `activity_or_vapor` (activities, chemical
-  potentials, EMF, vapor pressures), `mechanical` (bulk modulus), `density_or_microstructure` (molar volume).
+  potentials, EMF, vapor pressures), `mechanical` (bulk modulus), `density_or_microstructure` (molar volume),
+  `surface_energetics` (surface and interface energies and enthalpies, excess enthalpies of nanophases, surface free
+  energies, entropies, stresses and tensions, water adsorption and immersion enthalpies, polymorph crossover sizes,
+  and the areas, sizes, water contents and angles behind them).
 - `difference`, only if `value` is not what is printed: `{"printed": "...", "kind": "derivation or
   misprint_corrected", "why": "...", "method": "<how to redo it>"}`.
 - Your own words (quantity, note, method) are plain ASCII English.
