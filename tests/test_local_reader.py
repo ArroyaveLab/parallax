@@ -558,3 +558,34 @@ def test_chat_template_settings_go_with_every_request(project, tmp_path, server)
     server["replies"] = [("x", "stop")]
     plain.ask([{"role": "user", "content": "hi"}])
     assert "chat_template_kwargs" not in server["requests"][1]
+
+
+def test_an_answer_that_was_all_thinking_is_asked_again_with_less_effort(project, tmp_path, server):
+    folder = job(project, tmp_path)
+    server["replies"] = [("", "length"), (json.dumps(row(1)) + "\nEND OF PAGE", "stop")]
+    model = lr.Model(server["url"], "stand-in", template_kwargs={"reasoning_effort": "medium"},
+                     retry_kwargs={"reasoning_effort": "low"})
+    out = lr.read_job(folder, model, fix_rounds=0, complete=False, by_column=False)
+    assert [r["chat_template_kwargs"]["reasoning_effort"] for r in server["requests"]] == ["medium", "low"]
+    assert out["rows"] == 1 and out["pages_not_closed"] == []
+    assert out["usage"]["no_answer"] == 1 and out["usage"]["answered_on_retry"] == 1
+
+
+def test_a_partly_written_answer_goes_on_and_is_not_asked_again(server):
+    model = lr.Model(server["url"], "stand-in", retry_kwargs={"reasoning_effort": "low"})
+    server["replies"] = [("a line\nhalf a li", "length")]
+    assert model.ask([{"role": "user", "content": "hi"}]) == ("a line\nhalf a li", True)
+    assert len(server["requests"]) == 1
+
+
+def test_a_footnote_letter_is_set_aside():
+    keep, out = lr._split_non_values([{"value": "e", "quantity": "heat content"}, {"value": "5", "quantity": "x"}])
+    assert [r["value"] for r in keep] == ["5"] and [r["value"] for r in out] == ["e"]
+
+
+def test_temperature_and_seed_reach_the_server(project, tmp_path, server):
+    folder = job(project, tmp_path)
+    server["replies"] = [("END OF PAGE", "stop")] * 20
+    args = ["read", str(folder), "--url", server["url"], "--model", "stand-in", "--temperature", "1.0", "--seed", "3"]
+    assert lr.main(args) == 0
+    assert server["requests"][0]["temperature"] == 1.0 and server["requests"][0]["seed"] == 3

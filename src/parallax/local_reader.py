@@ -118,6 +118,8 @@ class Model:
     seed: int | None = None
     # Passed to the model's chat template with every request (Inkling's reasoning effort, for one).
     template_kwargs: dict | None = None
+    # Settings to ask again with when the whole answer went into thinking and nothing was written (a lower effort).
+    retry_kwargs: dict | None = None
     usage: dict = field(default_factory=lambda: {"calls": 0, "prompt_tokens": 0, "completion_tokens": 0})
 
     def __post_init__(self):
@@ -127,14 +129,28 @@ class Model:
             raise pj.ProjectError(str(e)) from None
 
     def ask(self, messages: list[dict], max_tokens: int | None = None) -> tuple[str, bool]:
+        """The reply and whether it was cut off. A reasoning model can spend its whole answer thinking and write nothing;
+        with retry_kwargs set, such a request is asked once more with them. One test reading lost whole pages this way."""
+        calls = self.usage["calls"]
+        text, cut = self._ask(messages, max_tokens, self.template_kwargs)
+        # No call counted means the conversation left no room, which a lower effort does not change.
+        if cut and not text.strip() and self.usage["calls"] > calls:
+            self.usage["no_answer"] = self.usage.get("no_answer", 0) + 1
+            if self.retry_kwargs:
+                text, cut = self._ask(messages, max_tokens, {**(self.template_kwargs or {}), **self.retry_kwargs})
+                if text.strip():
+                    self.usage["answered_on_retry"] = self.usage.get("answered_on_retry", 0) + 1
+        return text, cut
+
+    def _ask(self, messages: list[dict], max_tokens: int | None, template_kwargs: dict | None) -> tuple[str, bool]:
         """The reply and whether it was cut off at max_tokens. When the conversation leaves less room than max_tokens,
         the answer gets the room there is; with almost none left the reply is empty and counts as cut off."""
         limit = max_tokens or self.max_tokens
         req_body = {"model": self.name, "messages": messages, "max_tokens": limit, "temperature": self.temperature}
         if self.seed is not None:
             req_body["seed"] = self.seed
-        if self.template_kwargs:
-            req_body["chat_template_kwargs"] = self.template_kwargs
+        if template_kwargs:
+            req_body["chat_template_kwargs"] = template_kwargs
         body = json.dumps(req_body).encode()
         headers = {"Content-Type": "application/json"}
         if key := os.environ.get("PARALLAX_MODEL_KEY"):
@@ -157,7 +173,7 @@ class Model:
                 self.usage["context_full"] = self.usage.get("context_full", 0) + 1
                 if room < 1024 or max_tokens:
                     return "", True
-                return self.ask(messages, room)
+                return self._ask(messages, room, template_kwargs)
             except (urllib.error.URLError, TimeoutError):
                 if attempt == 2:
                     raise
@@ -652,7 +668,8 @@ def _split_non_values(rows: list[dict]) -> tuple[list[dict], list[dict]]:
             continue
         v = str(r.get("value", "")).strip()
         names = {str(x).strip().lower() for x in [*(r.get("phases") or []), r.get("material", "")] if x}
-        blank = (v.lower() in NOT_A_VALUE or v.lower() in names
+        # A single letter is a footnote mark standing in an empty cell.
+        blank = (v.lower() in NOT_A_VALUE or v.lower() in names or re.fullmatch(r"[A-Za-z]", v)
                  or str(r.get("quantity", "")).strip().lower() in {"material", "phase", "sample"})
         (out if blank else keep).append(r)
     return keep, out
@@ -975,6 +992,10 @@ def main(argv: list[str] | None = None) -> int:
                       help="which named figures the model reads itself (the rest stay flagged for a reader agent)")
     read.add_argument("--chat-template-kwargs", type=json.loads, default=None,
                       help='JSON passed to the chat template with every request, e.g. \'{"reasoning_effort": "medium"}\'')
+    read.add_argument("--retry-template-kwargs", type=json.loads, default=None,
+                      help="JSON to ask again with when an answer was all thinking and no text")
+    read.add_argument("--temperature", type=float, help="sampling temperature (default by variant: A 0.0, B 0.3)")
+    read.add_argument("--seed", type=int, help="sampling seed, needed with --temperature")
     read.add_argument("--text-every-page", action="store_true",
                       help="ask for the running text on its own on every page, not only on pages with a table")
     read.add_argument("--figures-from-captions", action="store_true",
@@ -986,7 +1007,10 @@ def main(argv: list[str] | None = None) -> int:
         if args.cmd == "job":
             print(make_job(pj.Extraction(args.project), args.paper, args.reader, args.to, args.profile, args.rules))
         else:
-            model = Model(args.url, args.model, args.max_tokens, template_kwargs=args.chat_template_kwargs)
+            if (args.temperature is None) != (args.seed is None):
+                raise pj.ProjectError("--temperature and --seed go together")
+            model = Model(args.url, args.model, args.max_tokens, args.temperature or 0.0, seed=args.seed,
+                          template_kwargs=args.chat_template_kwargs, retry_kwargs=args.retry_template_kwargs)
             out = read_job(args.folder, model, args.zoom, args.fix_rounds,
                            whole_text=not args.no_whole_text, read_figures=args.read_figures, variant=args.variant,
                            text_every_page=args.text_every_page, figures_from_captions=args.figures_from_captions,
