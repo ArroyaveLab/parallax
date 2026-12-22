@@ -28,7 +28,7 @@ TYPES = ("measured", "calculated", "assessed_parameter", "dataset_used", "cited"
 TOPICS = ("phase_formation", "phase_boundary", "miscibility_gap", "transformation", "ordering", "melting", "lattice_parameter",
           "composition", "enthalpy_of_formation", "enthalpy_increment", "heat_capacity", "entropy", "activity_or_vapor",
           "thermal_transport", "electrical", "mechanical", "density_or_microstructure", "diffusion", "synthesis", "method",
-          "thermal_expansion", "calculation", "solution_enthalpy", "gibbs_energy", "solubility", "other")
+          "thermal_expansion", "calculation", "solution_enthalpy", "gibbs_energy", "solubility", "surface_energetics", "other")
 REQUIRED = ("paper", "ledger_id", "row", "system", "value_type", "topic", "quantity", "value", "location", "image_checked")
 # Present on every row, "not stated" when the paper prints none; uncertainty_printed may be empty then. A reader who
 # leaves them out has not looked for an uncertainty at all (O149, round 9).
@@ -90,15 +90,20 @@ ORCHID_ENTRIES = "orchid_entries"
 # combustion enthalpies, formation from compounds. In the short protocol they carry property_code NONE. So do an
 # entropy increment S(T) - S(Tref) and a mean specific heat over a range: coded SM or CPM they would enter ORCHID as
 # wrong absolute values, and dropping them loses energetic data. And a reaction Gibbs energy other than formation,
-# or an equilibrium constant (topic gibbs_energy).
-UNCODED_ENTRY_TOPICS = ("solution_enthalpy", "enthalpy_of_formation", "entropy", "heat_capacity", "gibbs_energy")
+# or an equilibrium constant (topic gibbs_energy). And the surface energetics of a fine-grained phase (topic
+# surface_energetics): surface and interface (grain-boundary) energies and enthalpies, the excess enthalpy of a
+# nanophase over its bulk, surface free energy and entropy, surface stress and tension, water adsorption and
+# immersion enthalpies, crossover sizes, and the surface and interface areas, sizes, water contents and contact or
+# dihedral angles these are derived from, which shift a nanophase's stability.
+UNCODED_ENTRY_TOPICS = ("solution_enthalpy", "enthalpy_of_formation", "entropy", "heat_capacity", "gibbs_energy",
+                        "surface_energetics")
 INCREMENT_TOPICS = ("entropy", "heat_capacity")
 PRINTED_ON = re.compile(r"\s*\(p\.\s*(\d+)\)\s*$")
 # The order of work (Michael, 2026-12-07): 1 what an assessment needs, settled before anything else; 2 material
 # properties that cross-check thermodynamic results; 3 adjacent information, still read, sorted last.
 ASSESSMENT_TOPICS = ("phase_formation", "phase_boundary", "miscibility_gap", "transformation", "ordering", "melting",
                      "enthalpy_of_formation", "enthalpy_increment", "heat_capacity", "entropy", "activity_or_vapor",
-                     "solution_enthalpy", "gibbs_energy", "solubility")
+                     "solution_enthalpy", "gibbs_energy", "solubility", "surface_energetics")
 CROSS_CHECK_TOPICS = ("lattice_parameter", "density_or_microstructure", "mechanical", "thermal_expansion")
 CROSS_CHECK_CODES = ("LATTICE_A", "LATTICE_B", "LATTICE_C", "LATTICE_ALPHA", "LATTICE_BETA", "LATTICE_GAMMA",
                      "MOLAR_VOLUME", "BULK_MODULUS")
@@ -120,12 +125,15 @@ def scope_problems(r, scope):
     code = r.get("property_code")
     if code in (None, ""):
         return ["this protocol holds assessment values only: give the row its ORCHID property_code, or NONE for a "
-                "solution, drop solution, reaction or combustion enthalpy, a formation value from compounds, or a "
-                "reaction Gibbs energy or equilibrium constant; delete the row if the value is neither"]
+                "solution, drop solution, reaction or combustion enthalpy, a formation value from compounds, a "
+                "reaction Gibbs energy or equilibrium constant, or a surface energetics value; delete the row if the "
+                "value is none of these"]
     if code == "NONE" and (r.get("topic") not in UNCODED_ENTRY_TOPICS or r.get("value_type") in SETTINGS_TYPES):
         return ["property_code NONE is only for a calorimetric value ORCHID has no code for (topic solution_enthalpy "
                 "or enthalpy_of_formation, a reaction Gibbs energy or equilibrium constant with topic gibbs_energy, "
-                "or an entropy increment or mean specific heat with topic entropy or heat_capacity; never a sample or "
+                "an entropy increment or mean specific heat with topic entropy or heat_capacity, or a surface or "
+                "interface energetics value (or the area, size, water content or angle behind one) with topic "
+                "surface_energetics; never a sample or "
                 "method_detail row); delete the row if the value is not one (what an entry needs from it goes in "
                 "that entry's method, conditions, state or uncertainty)"]
     if code == "NONE" and r.get("topic") in INCREMENT_TOPICS:

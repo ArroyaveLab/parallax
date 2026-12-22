@@ -12,6 +12,7 @@ assert SETTING in FILLER
     ({"property_code": "HM_FORM", "topic": "enthalpy_of_formation"}, 1),
     ({"property_code": "TRANSITION_TEMPERATURE", "topic": "transformation"}, 1),
     ({"property_code": "NONE", "topic": "solution_enthalpy"}, 1),          # drop solution: the measurement itself
+    ({"property_code": "NONE", "topic": "surface_energetics"}, 1),         # a nanophase's surface enthalpy
     ({"topic": "enthalpy_of_formation"}, 1),                               # a settled row from before the codes
     ({"topic": "gibbs_energy", "value_type": "assessed_parameter"}, 1),
     ({"property_code": "LATTICE_A", "topic": "lattice_parameter"}, 2),

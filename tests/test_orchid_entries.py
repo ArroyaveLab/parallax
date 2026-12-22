@@ -109,3 +109,13 @@ def test_the_full_protocol_is_untouched_by_the_scope(tmp_path, monkeypatch):
     assert call("reader_check", key=k)[0]["errors"] == 0
     view(k, 1, 2, 3)
     assert "no row citing them" in call("reader_finish", key=k, status="done")[0]["error"]
+
+
+def test_surface_energetics_is_kept_with_code_none():
+    kept = {"property_code": "NONE", "topic": "surface_energetics", "value_type": "measured"}
+    assert checker.scope_problems(kept, "orchid_entries") == []
+    assert checker.scope_problems({**kept, "value_type": "sample"}, "orchid_entries")      # a BET setting is not one
+    assert checker.scope_problems({**kept, "topic": "electrical"}, "orchid_entries")
+    assert checker.scope_problems({**kept, "property_code": ""}, "orchid_entries")
+    short = (PROFILES / "orchid_entries" / "PROMPT.md").read_text(encoding="utf-8")
+    assert "| `surface_energetics` |" in short
