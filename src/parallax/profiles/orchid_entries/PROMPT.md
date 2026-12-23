@@ -36,7 +36,7 @@ program from your row, so a value in cal/mol, °C or at.% stays in cal/mol, °C 
 | `CHEMICAL_POTENTIAL` | chemical potential or partial Gibbs energy of one component |
 | `CPM` | heat capacity |
 | `SM` | absolute entropy |
-| `HEAT_CONTENT` | enthalpy increment, H(T) - H(298) |
+| `HEAT_CONTENT` | enthalpy increment from 298 K, H(T) - H(298); from any other reference it is `NONE` (topic `enthalpy_increment`) |
 | `TRANSITION_ENTHALPY` | enthalpy of fusion or of a transition |
 | `ACTIVITY`, `ACTIVITY_COEFFICIENT` | activity, activity coefficient of one component |
 | `EMF` | electromotive force of a cell |
@@ -57,15 +57,17 @@ are written, with `property_code` `NONE`:
 |---|---|
 | `solution_enthalpy` | an enthalpy of solution or of drop solution, in any solvent, at any temperature |
 | `enthalpy_of_formation` | an enthalpy of reaction, each line of a thermochemical cycle with its enthalpy, an enthalpy, Gibbs energy or entropy of formation from the oxides or other compounds, an enthalpy of combustion or of oxidation |
-| `entropy` | an entropy increment S(T) - S(T~ref~) printed relative to a reference temperature, never an absolute entropy (that is `SM`) |
+| `entropy` | an entropy increment S(T) - S(T~ref~) printed relative to a reference temperature above 0 K, and S(T) - S(0 K) of a glass or an amorphous phase; never an absolute entropy (that is `SM`, and so is S(T) - S(0 K) of a crystalline phase, rule 29) |
+| `enthalpy_increment` | an enthalpy increment H(T) - H(T~ref~) from a reference other than 298 K (H(T) - H(0 K)), also when printed divided by RT, as printed |
 | `heat_capacity` | a mean specific heat over a range, (H(T) - H(T~ref~))/(T - T~ref~), never a true heat capacity at one temperature (that is `CPM`) |
 | `gibbs_energy` | a Gibbs energy of a reaction other than formation from the elements (a vaporization, decomposition, exchange or redox reaction), and an equilibrium constant of any reaction (K, K~p~, log K) as printed, each at the temperature the page gives |
 | `surface_energetics` | the surface and interface energetics of a nanocrystalline or high-surface-area phase: a surface energy or surface enthalpy (anhydrous or hydrated surface), an interface or grain-boundary energy or enthalpy, the excess enthalpy of the nanophase over its bulk, a surface free energy, a surface entropy or temperature coefficient of a surface energy, a surface stress or a surface tension, an enthalpy of water adsorption (integral or differential, with the coverage it holds at), an enthalpy of immersion, the size or surface area at which two polymorphs cross in stability, and the surface area, interface area, particle or crystallite size, water content and contact or dihedral angle the paper derives one of these from, each with `value_type` `measured` or `calculated`, never `sample`; a band-edge or other electronic energy is not one |
 
 `quantity` says in words what it is and of which reaction; `state.reaction.printed` holds the reaction as printed
 when the page prints one. The temperature, the solvent and the calorimeter go in `state`, `conditions` and `method`
-of the row, never in rows of their own. An entropy increment or a mean specific heat carries its range, reference
-temperature included, in `state.temperature_printed` as printed ("1200 to 2500 K"); the check refuses one without it.
+of the row, never in rows of their own. An entropy increment, an enthalpy increment or a mean specific heat carries
+its range, reference temperature included, in `state.temperature_printed` as printed ("1200 to 2500 K", "0 to 298.15
+K"); the check refuses one without it.
 
 ## What is not written in this protocol
 
@@ -159,10 +161,12 @@ doubtful entry is seen by the reviewer; a value left out is seen by nobody.
       page gives none, "not printed". A transition or invariant temperature is the value itself and needs none.
     - `pressure_printed`: only when the page prints one.
     - `composition`: `{"basis": ..., "values": {"Ta": 58.0, "C": 42.0}, "printed": "..."}`, basis one of
-      `mole_fraction`, `atomic_percent`, `mass_percent`, `formula`, the numbers as printed, keyed by element. Never
-      convert between bases and never complete a composition the page leaves out. A compound's formula is its
-      composition (`TaC0.724` gives basis `formula`, Ta 1, C 0.724). `phase_compositions` is a list of `{"phase",
-      "basis", "values"}` for coexisting phases.
+      `mole_fraction`, `mole_percent`, `atomic_percent`, `mass_percent`, `formula`, the numbers as printed, keyed by
+      element. A composition printed in mol% of components, as oxide papers print it, has basis `mole_percent` and is
+      keyed by the component as printed ("75.2 mol% SiO2" gives `{"SiO2": 75.2}`), never `mole_fraction` with the
+      percent number. Never convert between bases and never complete a composition the page leaves out. A
+      compound's formula is its composition (`TaC0.724` gives basis `formula`, Ta 1, C 0.724). `phase_compositions`
+      is a list of `{"phase", "basis", "values"}` for coexisting phases.
     - `reference_state`: the phase of each element the value is relative to, as printed (`{"C": "graphite", "Ta":
       "bcc"}`), or `{"printed": "<the words>"}` when the page only says it in words. Written for formation, mixing
       and partial quantities and chemical potentials. Never from knowledge of the elements.
@@ -207,6 +211,23 @@ doubtful entry is seen by the reviewer; a value left out is seen by nobody.
     its own calculation (name the calculation in `method`), `cited` for another work's data with that work in
     `source`. A calculated curve is not read. A value printed elsewhere is not read again; its printed place has the
     row. `reader_check` redoes a digitised value from its calibration.
+26. **A cycle line with no number of its own is not a row.** A cycle line gives a row for each enthalpy it prints as a
+    number (`NONE`, topic `enthalpy_of_formation`). A line of only a reaction and a label ("dH(1)", "dH(4) = dH(1) -
+    dH(2) + dH(3)") puts its reaction in `state.reaction.printed` of the rows it gives, and the finishing note names
+    the table. A project rule that writes every cycle line holds only for lines with a number.
+27. **A figure series of another work or another substance is read too** (rule 25) when this protocol writes its
+    property: `value_type` cited, the work in `source`, `phases` as the legend names it. Many markers are no reason to
+    skip a series (rule 3).
+28. **Analysed compositions of the paper's samples** (microprobe, chemical analysis) are `PHASE_COMPOSITION` (rule 19),
+    a row per composition column in every basis printed (mol% RE2O3 and wt% HfO2 and RE2O3 give three rows per
+    sample). A total column and an analysis count are not rows.
+29. **S(T) - S(0 K) of a crystalline phase is the absolute entropy**, `SM`, with `note` "printed as S(T) - S(0 K)". Of a
+    glass or an amorphous phase it stays `NONE`, topic `entropy`, with its range.
+30. **A relative uncertainty keeps its plus-minus**: "+/- 1%", "+/- 0.01 X" (rule 7). A value printed at the
+    temperature where a stated accuracy changes ("2% below 10 K, 1% above") takes the larger bound, said in `note`.
+31. **A molar mass printed for the formula** (M = 227.575 g/mol for Zn(MeIm)2) makes the values per mole it covers `per
+    mole of formula unit`. A bare mol^-1 with nothing more is `not stated`.
+32. **A state word after a formula in `phases` is in round brackets**, printed so or not: "SiO2-K2O (melt)".
 
 ## One row
 

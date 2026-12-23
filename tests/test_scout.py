@@ -580,3 +580,11 @@ def test_the_link_kind_is_recorded_and_shown(project):
     call("decide_candidates", candidates=["T001-S1"], decision="not_covered", user_words="another value", by="Opus")
     c = Ledger(project / "ledger.jsonl").paper("T001").candidates["T001-S1"]
     assert c.covered_by == [] and c.match_kind == ""
+
+
+def test_a_sign_printed_as_a_word_is_a_candidate(project):
+    ks, _ = call("pack_scout", paper="T001")
+    k = ks["key_S"]
+    call("reader_write_rows", key=k, rows=[srow(1, "LuPO4", "sign of the heat capacity", "positive", "", SECOND)])
+    lines = " ".join(call("reader_check", key=k)[0]["error_lines"])
+    assert "holds no number" not in lines and "word positive of value_printed is not in the quote" in lines

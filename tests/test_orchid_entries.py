@@ -119,3 +119,13 @@ def test_surface_energetics_is_kept_with_code_none():
     assert checker.scope_problems({**kept, "property_code": ""}, "orchid_entries")
     short = (PROFILES / "orchid_entries" / "PROMPT.md").read_text(encoding="utf-8")
     assert "| `surface_energetics` |" in short
+
+
+def test_an_enthalpy_increment_from_0_k_is_kept_with_its_range():
+    kept = {"property_code": "NONE", "topic": "enthalpy_increment", "value_type": "calculated",
+            "state": {"temperature_printed": "0 to 298.15 K"}}
+    assert checker.scope_problems(kept, "orchid_entries") == []
+    no_range = checker.scope_problems({**kept, "state": {"temperature_printed": "not printed"}}, "orchid_entries")
+    assert no_range and "temperature range" in no_range[0]
+    short = (PROFILES / "orchid_entries" / "PROMPT.md").read_text(encoding="utf-8")
+    assert "| `enthalpy_increment` |" in short and "`mole_percent`" in short

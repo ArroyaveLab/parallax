@@ -35,6 +35,8 @@ FIELDS = REQUIRED + ("unit", "conditions", "source", "note", "quote_unusable", "
 # A figure reading is in the same unit as the pair's, so values within the two reading uncertainties are one point;
 # the place on the other axis must agree to this fraction as well.
 AT_NEAR = 0.03
+# A sign printed as a word is a value too: a table of contributions marked "positive" or "negative" (oxide pilot, O967).
+SIGN_WORDS = re.compile(r"\b(?:positive|negative)\b", re.I)
 
 
 def candidate_id(paper: str, n: int) -> str:
@@ -67,7 +69,7 @@ def row_problems(r: dict, rec: dict, paper: dict) -> list[str]:
         out.append("value is only for a value read off a figure, with the figure field; a printed value goes in "
                    "value_printed")
     vp = str(r.get("value_printed", ""))
-    words = {w.lower() for w in cmp.NUMBER_WORDS.findall(vp)}
+    words = {w.lower() for w in cmp.NUMBER_WORDS.findall(vp) + SIGN_WORDS.findall(vp)}
     if not re.search(r"\d", vp) and not words:
         out.append("value_printed holds no number; a scout candidate is a property with a printed value")
     # A value printed as a word ("zero magnetic moment") is a candidate as the pair's rule 24 has it; its word must

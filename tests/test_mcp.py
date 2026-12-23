@@ -475,3 +475,10 @@ def test_the_reviewer_sees_the_misprints_the_readers_noted(project):
     assert seen["A"] == [] and seen["B"][0]["what"] == noted["what"]
     call("report")
     assert "planted: the sign of the enthalpy" in (project / "report.html").read_text(encoding="utf-8")
+
+
+def test_a_key_never_starts_with_a_hyphen(monkeypatch):
+    import parallax.project as pj
+    drawn = iter(["-ViPvjloZ5Nqd1i8mCCFAK13fuR-h5dF", "Ko-SMf25h_NlBchKp42VjkfI9bt_yil6"])
+    monkeypatch.setattr(pj.secrets, "token_urlsafe", lambda n: next(drawn))
+    assert pj._new_key() == "Ko-SMf25h_NlBchKp42VjkfI9bt_yil6"

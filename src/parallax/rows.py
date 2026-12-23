@@ -57,7 +57,8 @@ FIGURE_TYPES = ("measured", "calculated", "cited", "other")
 # "Fe-0.95 at. pct Mn", "28.4 %at. Mn": a sample composition written where its phase belongs.
 COMPOSITION_LABEL = re.compile(r"(?i)\d\s*(?:%|at\.?\s*(?:pct|%)|wt\.?|mol\.?\s*%|pct)|^\s*[A-Z][a-z]?\s*-\s*\d")
 TRANSITION_CODES = ("TRANSITION_TEMPERATURE", "INVARIANT_TEMPERATURE")
-COMPOSITION_BASES = ("mole_fraction", "atomic_percent", "mass_percent", "formula")
+# mole_percent is mol% as printed, keyed by element or by component (75.2 mol% SiO2 in an oxide melt).
+COMPOSITION_BASES = ("mole_fraction", "mole_percent", "atomic_percent", "mass_percent", "formula")
 UNIT_BASES = ("per mole of atoms", "per mole of formula unit", "not stated")
 TRANSITION_KINDS = ("eutectic", "peritectic", "monotectic", "syntectic", "eutectoid", "peritectoid", "monotectoid",
                     "quasi-peritectic", "congruent melting", "congruent transformation", "polymorphic", "magnetic",
@@ -94,10 +95,12 @@ ORCHID_ENTRIES = "orchid_entries"
 # surface_energetics): surface and interface (grain-boundary) energies and enthalpies, the excess enthalpy of a
 # nanophase over its bulk, surface free energy and entropy, surface stress and tension, water adsorption and
 # immersion enthalpies, crossover sizes, and the surface and interface areas, sizes, water contents and contact or
-# dihedral angles these are derived from, which shift a nanophase's stability.
-UNCODED_ENTRY_TOPICS = ("solution_enthalpy", "enthalpy_of_formation", "entropy", "heat_capacity", "gibbs_energy",
-                        "surface_energetics")
-INCREMENT_TOPICS = ("entropy", "heat_capacity")
+# dihedral angles these are derived from, which shift a nanophase's stability. An enthalpy increment from a reference
+# other than 298.15 K (H(T) - H(0 K), a tabulated dH/RT) is NONE with topic enthalpy_increment: HEAT_CONTENT means
+# H(T) - H(298.15 K) and the export carries no other reference.
+UNCODED_ENTRY_TOPICS = ("solution_enthalpy", "enthalpy_of_formation", "entropy", "heat_capacity", "enthalpy_increment",
+                        "gibbs_energy", "surface_energetics")
+INCREMENT_TOPICS = ("entropy", "heat_capacity", "enthalpy_increment")
 PRINTED_ON = re.compile(r"\s*\(p\.\s*(\d+)\)\s*$")
 # The order of work (Michael, 2026-12-07): 1 what an assessment needs, settled before anything else; 2 material
 # properties that cross-check thermodynamic results; 3 adjacent information, still read, sorted last.
@@ -131,7 +134,8 @@ def scope_problems(r, scope):
     if code == "NONE" and (r.get("topic") not in UNCODED_ENTRY_TOPICS or r.get("value_type") in SETTINGS_TYPES):
         return ["property_code NONE is only for a calorimetric value ORCHID has no code for (topic solution_enthalpy "
                 "or enthalpy_of_formation, a reaction Gibbs energy or equilibrium constant with topic gibbs_energy, "
-                "an entropy increment or mean specific heat with topic entropy or heat_capacity, or a surface or "
+                "an entropy increment or mean specific heat with topic entropy or heat_capacity, an enthalpy "
+                "increment from a reference other than 298.15 K with topic enthalpy_increment, or a surface or "
                 "interface energetics value (or the area, size, water content or angle behind one) with topic "
                 "surface_energetics; never a sample or "
                 "method_detail row); delete the row if the value is not one (what an entry needs from it goes in "
@@ -363,7 +367,7 @@ def _composition_problems(c, where):
     vals = c.get("values")
     out = []
     if not isinstance(vals, dict) or not vals:
-        out.append(f"{where}.values must be an object {{ELEMENT: number}}")
+        out.append(f"{where}.values must be an object {{ELEMENT or COMPONENT: number}}")
     else:
         for el, v in vals.items():
             if not isinstance(v, (int, float)) or isinstance(v, bool) or v < 0:
