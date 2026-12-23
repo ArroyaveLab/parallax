@@ -358,21 +358,41 @@ def reference_state(state: dict, els: list[str]) -> dict:
 
 
 def mole_fractions(c: dict, where: str) -> dict[str, float]:
-    basis, vals = c.get("basis"), c.get("values") or {}
-    vals = {str(k).upper(): float(v) for k, v in vals.items()}
+    basis, raw = c.get("basis"), c.get("values") or {}
     if basis == "mass_percent":
         raise Gap("composition_mass_percent", f"{where} is printed in mass percent; the export does not convert it "
                   "(no atomic masses are read from outside the paper)")
-    if basis == "atomic_percent":
-        out = {k: v / 100.0 for k, v in vals.items()}
-    elif basis == "formula":
+    if basis == "formula":
+        vals = {str(k).upper(): float(v) for k, v in raw.items()}
         tot = sum(vals.values())
         out = {k: v / tot for k, v in vals.items()}
-    elif basis == "mole_fraction":
-        out = vals
+    elif basis in ("atomic_percent", "mole_percent", "mole_fraction"):
+        scale = 1.0 if basis == "mole_fraction" else 0.01
+        out = components_to_elements({str(k): float(v) * scale for k, v in raw.items()}, where)
     else:
         raise Gap("composition_unconvertible", f"{where} has basis {basis!r}")
     return {k: round(v, 10) for k, v in out.items()}
+
+
+def components_to_elements(fractions: dict[str, float], where: str) -> dict[str, float]:
+    """Element mole fractions from fractions keyed by element, or by component as an oxide paper prints them
+    (0.752 SiO2, 0.248 K2O). Components convert only when they make up the whole: with one left unprinted the
+    export cannot tell which compound is the balance."""
+    formulas = {k: parse_formula(k) for k in fractions}
+    # "MN" is an element key written in capitals, not M and N; a component shows a lower-case letter or a count.
+    if not any(f and len(f) > 1 and re.search(r"[a-z\d]", k) for k, f in formulas.items()):
+        return {k.upper(): v for k, v in fractions.items()}
+    if unparsed := [k for k, f in formulas.items() if not f]:
+        raise Gap("composition_unparsed", f"{where} names {unparsed[0]!r}, which is not a formula")
+    if abs(sum(fractions.values()) - 1.0) > 0.005:
+        raise Gap("composition_partial_components", f"{where} prints components ({', '.join(fractions)}) that do not "
+                  "add up to the whole; the export converts components to elements only when every one is printed")
+    atoms: dict[str, float] = {}
+    for k, x in fractions.items():
+        for el, n in formulas[k].items():
+            atoms[el] = atoms.get(el, 0.0) + x * n
+    total = sum(atoms.values())
+    return {el: a / total for el, a in atoms.items()}
 
 
 def with_balance(c: dict[str, float], els: list[str]) -> tuple[dict[str, float], str | None]:

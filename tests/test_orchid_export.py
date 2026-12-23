@@ -530,3 +530,20 @@ def test_orchid_validator_accepts_a_phase_composition(tmp_path):
                           "--release-data", str(ORCHID_DATA)],
                          capture_output=True, text=True, encoding="utf-8", timeout=300)
     assert "0 error(s)" in res.stdout and "1 contributed value(s) converted" in res.stdout, res.stdout
+
+
+def test_mol_percent_of_oxide_components_becomes_element_fractions():
+    c = {"basis": "mole_percent", "values": {"SiO2": 75.0, "K2O": 25.0}, "printed": "75 mol% SiO2"}
+    assert checker._composition_problems(c, "state.composition") == []
+    # 0.75 SiO2 + 0.25 K2O holds 0.75 Si, 0.5 K and 1.75 O in 3.0 atoms
+    assert ox.mole_fractions(c, "state.composition") == pytest.approx({"SI": 0.75 / 3.0, "K": 0.5 / 3.0,
+                                                                        "O": 1.75 / 3.0})
+    # element keys keep their old meaning, also in capitals
+    assert ox.mole_fractions({"basis": "mole_percent", "values": {"Mn": 20.0}}, "c") == {"MN": 0.2}
+    assert ox.mole_fractions({"basis": "mole_fraction", "values": {"MN": 0.2}}, "c") == {"MN": 0.2}
+
+
+def test_mol_percent_with_the_balance_component_unprinted_is_a_gap():
+    with pytest.raises(ox.Gap) as gap:
+        ox.mole_fractions({"basis": "mole_percent", "values": {"SiO2": 75.2}}, "state.composition")
+    assert gap.value.code == "composition_partial_components"

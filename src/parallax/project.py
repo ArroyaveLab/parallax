@@ -148,6 +148,13 @@ def _sha(b: bytes) -> str:
     return hashlib.sha256(b).hexdigest()
 
 
+def _new_key() -> str:
+    # An agent handed a key that starts with "-" can read it as an option and drop the hyphen (oxide pilot, O1041).
+    while (key := secrets.token_urlsafe(24)).startswith("-"):
+        pass
+    return key
+
+
 _FINGERPRINTS: dict[tuple[str, int, int], str] = {}
 
 
@@ -446,7 +453,7 @@ class Extraction:
             for name in ("PROMPT.md", "example_rows.jsonl"):
                 if (self.prompt_dir / name).exists():
                     shutil.copy2(self.prompt_dir / name, folder / name)
-        key = secrets.token_urlsafe(24)
+        key = _new_key()
         # views_recorded marks a reading whose page views are all in views.jsonl; a packet made before that has
         # views no file holds, so finish does not ask it for them.
         Packet(folder, {"paper": paper, "reader": label, "key_sha256": _sha(key.encode()),
@@ -492,7 +499,7 @@ class Extraction:
             pk.meta["note"] = _where_rows_stop(pk)
         elif not pk.meta.get("note"):
             pk.meta["note"] = self._last_note(paper, pk.meta["reader"])
-        key = secrets.token_urlsafe(24)
+        key = _new_key()
         pk.meta.update(key_sha256=_sha(key.encode()), finished=None, reopened=pk.meta.get("reopened", 0) + 1,
                        resumed_unfinished=unfinished)
         pk.save_meta()
@@ -521,7 +528,7 @@ class Extraction:
             shutil.copy2(self.prompt_dir / "PROMPT.md", pk.folder / "PROMPT.md")
             if (self.prompt_dir / "example_rows.jsonl").exists():
                 shutil.copy2(self.prompt_dir / "example_rows.jsonl", pk.folder / "example_rows.jsonl")
-        key = secrets.token_urlsafe(24)
+        key = _new_key()
         pk.meta.update(key_sha256=_sha(key.encode()), finished=None, extended=pk.meta.get("extended", 0) + 1,
                        extend_task=task, rows_before=rows_before, extend_prompt_version=self.prompt_version())
         pk.save_meta()

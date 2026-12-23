@@ -29,7 +29,8 @@ looking for are not lost. A reviewer and the user decide later which ones matter
   signs, plus-minus signs, subscripts and degree signs.
 - Copy `quote` exactly from the page text (one sentence or table line, at least 20 characters) so a reviewer can find
   it. The digits of `value_printed` must be in the quote. A value printed as a word ("zero magnetic moment", "two
-  runs") is a row too, with the word in `value_printed`; the word must be in the quote.
+  runs", a sign printed as "positive" or "negative") is a row too, with the word in `value_printed`; the word must be
+  in the quote.
 - Never convert, round, average or correct. Copy what the page prints.
 - Figures are read too. A value a figure shows that the paper prints nowhere else is a candidate: every data marker of
   every series, in every figure, panel and inset, one row per marker, and a measured curve at each labelled tick of
