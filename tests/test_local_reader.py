@@ -98,6 +98,15 @@ def test_cut_off_answer_refused_row_and_restart(project, tmp_path, server):
         lr.read_job(folder, lr.Model(server["url"], "another"), complete=False, by_column=False)
 
 
+def test_a_job_that_lost_its_empty_output_folder_still_reads(project, tmp_path, server):
+    folder = job(project, tmp_path)
+    (folder / "output").rmdir()
+    server["replies"] = [(json.dumps(row(0)) + "\nEND OF PAGE", "stop")]
+    out = lr.read_job(folder, lr.Model(server["url"], "stand-in"), complete=False, by_column=False, fix_rounds=0)
+    assert out["rows"] == 1 and out["pages_not_closed"] == [], out
+    assert [r["row"] for r in pj._jsonl(lr.open_job(folder).output)] == [1]
+
+
 def test_row_left_wrong_is_counted_not_hidden(project, tmp_path, server):
     folder = job(project, tmp_path)
     wrong = second(quote="a sentence the page does not print")
