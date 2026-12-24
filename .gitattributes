@@ -3,6 +3,7 @@
 
 # Scripts that must keep one line ending.
 *.sh   text eol=lf
+*.slurm text eol=lf
 *.bat  text eol=crlf
 *.cmd  text eol=crlf
 

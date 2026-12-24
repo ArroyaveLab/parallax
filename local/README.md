@@ -36,6 +36,7 @@ scorer used in the tests.
 | `rules/gemma_rules.md`, `rules/inkling_rules.md`, `rules/inkling_scout_rules.md` | the rules Gemma and Inkling get on top of the protocol (readers A and B, and Inkling's scout) |
 | `sol/run_readers.slurm` | reads papers with Gemma, Inkling or Muse on ASU Sol, one GPU per reading (three readings per paper, two for Muse) |
 | `sol/setup_muse.sh` | Muse's vLLM nightly and its weights at the tested revision, in scratch |
+| `vision/setup_vision.sh`, `vision/run_readers.slurm`, `vision/submit.sh` | the same readings on TAMUS VISION, several papers per task (untested) |
 
 ## Status (2026-12-12)
 
@@ -143,6 +144,30 @@ reasoning token IDs on its own; the readings were complete regardless.
 
 A copy or a zip can drop a job's empty `output/` folder, and the first Sol pilot lost all 30 readings that way. The
 reader now makes the folder when it is missing.
+
+## On TAMUS VISION (untested)
+
+The scripts in `vision/` have not been run on VISION. They follow its documentation (partition `def`, a 48-hour
+limit, GPU count and time required) and keep the model settings of `sol/run_readers.slurm`, which were tested. Treat
+the first run as the test: a few papers, then compare the readings with the same papers read on Sol.
+
+One change from Sol: a task serves the model once and reads `PER` papers (default 10) in turn, so loading the weights
+and compiling is paid once per group of papers, not once per paper. A task still uses one GPU (an H200 of 141 GB),
+with the same settings as an 80 GB A100 on Sol.
+
+```
+git clone https://github.com/ArroyaveLab/parallax.git && mkdir -p work && cp -r parallax/src work/parallax-src
+cd work   # put jobs/ here, made with `local_reader job` as below
+READERS=<scratch folder>/readers MODELS="inkling muse" bash ../parallax/local/vision/setup_vision.sh
+READERS=<scratch folder>/readers MODEL=inkling DRY=1 bash ../parallax/local/vision/submit.sh papers.txt
+READERS=<scratch folder>/readers MODEL=inkling bash ../parallax/local/vision/submit.sh papers.txt
+```
+
+`submit.sh` checks that every job folder exists and works out the array size. `PER`, `MAX` (tasks at once),
+`ACCOUNT` and `QOS` are optional; `DRY=1` prints the sbatch line only. Not known yet: which Python a fresh login
+gives (setup needs 3.10 or later), whether large downloads must go through a data transfer node, and the time a page
+takes on an H200. Inkling and Gemma were not pinned to a revision on Sol, so `setup_vision.sh` writes the revision it
+downloads to `revisions.txt` in READERS; Muse stays at the revision of `sol/setup_muse.sh`.
 
 ## Setup on Grace
 
