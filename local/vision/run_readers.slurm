@@ -5,25 +5,24 @@
 #
 # UNTESTED: written from the VISION documentation and the Sol script, never run on VISION.
 #
-# Readings on TAMUS VISION, one H200 per task. The model settings are those of ../sol/run_readers.slurm. One difference:
-# a task serves the model once and reads PER papers (default 10) one after another, so the model is not loaded again
-# for every paper. Submit with submit.sh, which works out the array size:
+# Readings on TAMUS VISION, one H200 per task, one reading of one paper per task: each task loads the model, reads its
+# paper and stops. The model settings are those of ../sol/run_readers.slurm. Submit with submit.sh, which works out
+# the array size:
 #
 #     READERS=<folder made by setup_vision.sh> MODEL=inkling bash submit.sh papers.txt
 #
 # Run it from a folder holding jobs/ (made with `local_reader job`, named <paper>_<tag> with the tags below) and
 # parallax-src/ (this repository's src). Inkling and Gemma read each paper three times (reader A, reader B and the
-# scout), Muse twice. Task K*c + r is reader r of the c-th group of PER papers. A task cut off at the 48-hour limit
-# resumes at its first unread page when run again; papers it finished are skipped.
+# scout): task 3n is reader A of paper n, 3n+1 reader B, 3n+2 the scout. Muse reads it twice: task 2n is reader A,
+# 2n+1 reader B. A task cut off at the 48-hour limit resumes at its first unread page when run again.
 set -u
 : "${READERS:?set READERS to the folder made by setup_vision.sh}"
 MUSE=${MUSE:-$READERS/muse-glimmer}
-PER=${PER:-10}
 PAPERS=("$@")
 K=3; [ "${MODEL:-}" = muse ] && K=2
-I=$SLURM_ARRAY_TASK_ID; R=$((I % K)); C=$((I / K))
-GROUP=("${PAPERS[@]:$((C * PER)):$PER}")
-[ ${#GROUP[@]} -gt 0 ] || { echo "task $I has no papers (array larger than the paper list)"; exit 0; }
+I=$SLURM_ARRAY_TASK_ID; R=$((I % K)); N=$((I / K))
+[ $N -lt ${#PAPERS[@]} ] || { echo "task $I has no paper (array larger than the paper list)"; exit 0; }
+P=${PAPERS[$N]}
 VLLM=vllm; REV=; WAIT=120
 case ${MODEL:-} in
   inkling)
@@ -73,7 +72,7 @@ fi
 # A port the system says is free, since eight tasks can share a node and array task numbers run past 100.
 PORT=$(python -c "import socket; s = socket.socket(); s.bind(('127.0.0.1', 0)); print(s.getsockname()[1])")
 URL=http://127.0.0.1:$PORT/v1
-LOG=results/server_${TAG}_$C.$SLURM_JOB_ID.log
+LOG=results/server_${P}_$TAG.$SLURM_JOB_ID.log
 $VLLM serve "$DIR" --served-model-name $TAG --host 127.0.0.1 --port $PORT --gpu-memory-utilization 0.92 \
   --limit-mm-per-prompt '{"image": 1, "video": 0}' "${SERVE[@]}" > "$LOG" 2>&1 &
 SERVER=$!
@@ -86,14 +85,8 @@ for i in $(seq 1 $WAIT); do
 done
 curl -sf $URL/models >/dev/null || { echo "server not ready after $((WAIT / 6)) min"; exit 1; }
 
-FAILED=0
-for P in "${GROUP[@]}"; do
-  echo "=== $P $TAG ($REPO) on $(hostname) $(date)"
-  python -m parallax.local_reader read jobs/${P}_$TAG --url $URL --model $TAG --no-whole-text "${READ[@]}" \
-    > results/${P}_$TAG.json 2> results/${P}_$TAG.err
-  RC=$?; echo "exit $RC $(date)"; [ $RC -eq 0 ] || FAILED=$((FAILED + 1))
-  # A server that died mid-paper fails every paper after it; stop so the task can be run again.
-  kill -0 $SERVER 2>/dev/null || { echo "server died after $P"; tail -40 "$LOG"; exit 1; }
-done
-echo "done: ${#GROUP[@]} papers, $FAILED failed"
-[ $FAILED -eq 0 ]
+echo "=== $P $TAG ($REPO) on $(hostname) $(date)"
+python -m parallax.local_reader read jobs/${P}_$TAG --url $URL --model $TAG --no-whole-text "${READ[@]}" \
+  > results/${P}_$TAG.json 2> results/${P}_$TAG.err
+RC=$?; echo "exit $RC $(date)"; cat results/${P}_$TAG.json
+exit $RC
