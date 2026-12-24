@@ -34,7 +34,8 @@ scorer used in the tests.
 | `rules/oxide_rules_verbatim.md` | 70 rules of the oxide project, word for word, that the local readers get with the ORCHID-entries prompt |
 | `scoring/score.py` | a reading of one paper against its settled rows: found, missed, wrong sign, extra |
 | `rules/gemma_rules.md`, `rules/inkling_rules.md`, `rules/inkling_scout_rules.md` | the rules Gemma and Inkling get on top of the protocol (readers A and B, and Inkling's scout) |
-| `sol/run_readers.slurm` | reads papers with Gemma or Inkling on ASU Sol, three readings per paper, one GPU each |
+| `sol/run_readers.slurm` | reads papers with Gemma, Inkling or Muse on ASU Sol, one GPU per reading (three readings per paper, two for Muse) |
+| `sol/setup_muse.sh` | Muse's vLLM nightly and its weights at the tested revision, in scratch |
 
 ## Status (2026-12-12)
 
@@ -99,6 +100,49 @@ Settings, as tested:
 | Both | `--read-figures none --no-whole-text --text-every-page` (the Gemma scout without `--text-every-page`) | |
 
 Figures were not read in this test.
+
+## Graphs, and Muse Glimmer on ASU Sol (2026-12-23)
+
+Ten papers of an oxide thermochemistry list were read with graphs on (`--read-figures all --split-panels
+--figures-from-captions`), against the Sonnet pass of the same papers. The graph key is the 258 points both Sonnet
+readers digitised alike. The printed-value key is the 401 values both Sonnet readers wrote alike with the same ORCHID
+property code.
+
+Inkling with graphs on found 97 (reader A) and 107 (reader B) of the 258 points, and 123 and 195 of its own points,
+on graphs Sonnet read, matched no Sonnet point. Full runs with Inkling therefore keep `--read-figures none`, so each reading only lists the
+graphs that hold data (`figures_to_read.jsonl`) for another reader.
+
+Muse Glimmer 1.5 30B (Meta, BF16) read the same papers twice, with graphs on, the same prompt and Inkling's rules.
+Inkling's printed values below are from its graphs-off readings.
+
+| | Inkling A | Inkling B | Muse A | Muse B |
+|---|---|---|---|---|
+| Printed values found (of 401) | 385 (96.0%) | 387 (96.5%) | 399 (99.5%) | 398 (99.3%) |
+| Graph points found within 5% of the tick span (of 258) | 97 (38%) | 107 (41%) | 70 (27%) | 192 (74%) |
+| Graph points written | 370 | 405 | 866 | 920 |
+
+- Most of the printed-value gap is one paper of 76 values, which Inkling read to 63 and 64 and Muse to 76 and 75. On
+  the other nine the two models are close.
+- Muse's reader A misread the axis tick labels on three papers and matched no key point there, while reader B found nearly every key point on six papers. One reading of
+  a graph is not enough. A point is kept when both readings agree, and the rest go to the page image.
+- Muse listed every graph Inkling's three readers listed (31) and 12 more, but wrote points for only 24 of its 43.
+  A scanned paper gave neither reader usable points.
+- A page took about 16 minutes per reading on one A100, graphs included. Inkling with graphs off took about 7.4.
+
+Settings, as tested:
+
+| | Muse |
+|---|---|
+| Model | `meta-models/Muse-Glimmer-1.5-30B`, revision `4bc2b405`, Apache-2.0 with Meta's usage policy, passes `parallax.prohibited` |
+| vLLM | nightly `0.36.0rc1.dev727+gc966421b2` (image input for this model is only in vLLM main, PR 75696), `--reasoning-parser muse_glimmer --generation-config auto --max-model-len 65536` |
+| Reader | `--max-tokens 32000 --temperature 1.0`, seeds 11 (A) and 7 (B), reasoning effort high with a low-effort retry, `--read-figures all --split-panels --figures-from-captions --text-every-page --no-whole-text` |
+| Rules (`job --rules`) | `rules/inkling_rules.md` |
+
+`sol/setup_muse.sh` builds the nightly and fetches the weights. At start vLLM logs that it could not find the
+reasoning token IDs on its own; the readings were complete regardless.
+
+A copy or a zip can drop a job's empty `output/` folder, and the first Sol pilot lost all 30 readings that way. The
+reader now makes the folder when it is missing.
 
 ## Setup on Grace
 

@@ -1167,6 +1167,9 @@ def read_job(folder: Path, model: Model, zoom: float | None = None, fix_rounds: 
     """Read every page of a job that has not been read yet. Safe to run again after a job was cut off. The variant
     follows the job's reader (B for reader B, A otherwise) unless given."""
     pk = open_job(folder)
+    # A zip or a copy can drop the empty output/ a job is made with; writing the first page then fails after the
+    # page is read (the oxide pilot on Sol lost all 30 readings this way).
+    (pk.folder / "output").mkdir(exist_ok=True)
     variant = variant or ("B" if pk.meta.get("reader") == "B" else "A")
     if variant not in VARIANTS:
         raise pj.ProjectError(f"variant is one of {', '.join(VARIANTS)}")
