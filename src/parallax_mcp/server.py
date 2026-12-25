@@ -340,7 +340,8 @@ def reader_read_rows(key: str, start: int = 1, limit: int = 200) -> dict:
 
 def reader_write_misprints(key: str, misprints: list[dict], mode: Literal["append", "replace"] = "append") -> dict:
     """Write misprint records as the prompt defines them: ledger_id, location, quote copied from the page text,
-    what."""
+    what. On a page with no text layer (a scan) there is nothing to quote; write "image_only": true instead of the
+    quote."""
     def run():
         _, pk = _reader(key)
         return {"misprints_in_file": pj.write_lines(pk, pk.misprints, misprints, mode)}

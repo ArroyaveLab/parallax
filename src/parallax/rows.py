@@ -77,6 +77,16 @@ DECIMAL_GAP = re.compile(r"(?<![\d.])(\d{1,3}\.) (?=\d)")
 squash = lambda s: re.sub(r"\s+", " ", DECIMAL_GAP.sub(r"\1", DIGIT_GAP.sub("", s or ""))).strip()
 numbers = lambda s: re.findall(r"\d+(?:[.,]\d+)?", str(s))
 DECIMAL_COLON = re.compile(r"(\d):(\d)")
+# An OCR text layer can give a zero as the letter O ("8OO0C" for 800 °C, O098). A capital O between digits is read back
+# as 0 when a number is looked up. A run after a letter is a formula (Al2O3) and stays as it is, and so does an O or o
+# after the last digit: old scans print the degree sign as o ("25oC" is 25 °C), and reading it as 0 would pass 250.
+OCR_ZERO = re.compile(r"(?<![A-Za-z])\d[\dO]*O[\dO]*\d")
+
+
+def ocr_zeros(s):
+    return OCR_ZERO.sub(lambda m: m.group(0).replace("O", "0"), s)
+
+
 # The label cell of a cycle-table line (rule 172), written after a semicolon in value, as in "...; dH(4) = dH_DS(AO)". The
 # text layer gives it apart from the reaction cell, so its digits are looked for on the page, not in the quote.
 LABEL_CELL = re.compile(r";\s*(?:Δ|d|D)H[^;]*$")
@@ -276,7 +286,7 @@ def row_problems(r, rec, paper, carried=None):
         wanted = [] if figure else numbers(value)
         where = next((w for w in windows if all(n in w for n in wanted)), windows[0])
         tier = "letters"
-    where = DECIMAL_COLON.sub(r"\1.\2", where)
+    where = ocr_zeros(DECIMAL_COLON.sub(r"\1.\2", where))
     if "difference" in r:
         out += difference_problems(r["difference"], where)
     elif not figure:
@@ -393,7 +403,9 @@ def state_problems(r, paper, pg, q):
         out.append("state.phases_not_observed is a list of the phases looked for and not found, as printed")
     if "figure" in r:   # numbers of the state were read off the figure too
         q = q + " " + str((r.get("figure") or {}).get("at", "") if isinstance(r.get("figure"), dict) else "")
-    page = DECIMAL_COLON.sub(r"\1.\2", squash(paper["pages"][pg - 1])) if pg and 1 <= pg <= len(paper["pages"]) else ""
+    q = ocr_zeros(q)
+    page = (ocr_zeros(DECIMAL_COLON.sub(r"\1.\2", squash(paper["pages"][pg - 1])))
+            if pg and 1 <= pg <= len(paper["pages"]) else "")
     for k in ("temperature_printed", "pressure_printed"):
         v = st.get(k)
         if v is None:
@@ -406,7 +418,7 @@ def state_problems(r, paper, pg, q):
             wp, wpage = pg, page
             if at:
                 wp = int(at.group(1))
-                wpage = (DECIMAL_COLON.sub(r"\1.\2", squash(paper["pages"][wp - 1]))
+                wpage = (ocr_zeros(DECIMAL_COLON.sub(r"\1.\2", squash(paper["pages"][wp - 1])))
                          if 1 <= wp <= len(paper["pages"]) else "")
                 if not wpage:
                     out.append(f"state.{k} names p.{wp}, which the paper does not have")
@@ -548,8 +560,16 @@ def printed_problems(r, paper, pg, carried=None):
     return out
 
 
+def scan_page(paper, pg):
+    """True when p.pg has no text of its own: under 200 characters, or only a banner printed the same on two other pages
+    (a publisher's "Downloaded from" line over a scan, O099)."""
+    page = squash(paper["pages"][pg - 1])
+    return len(page) < 200 or sum(squash(p) == page for p in paper["pages"]) >= 3
+
+
 def misprint_problems(recs, path, folder=HERE, papers=None):
-    """Every misprint must quote the PDF text, so a misprint cannot be reported without being there."""
+    """Every misprint must quote the PDF text, so a misprint cannot be reported without being there. A page without
+    text (a scan) has nothing to quote; there the misprint says image_only instead."""
     if not path.exists():
         return []
     name = path.name
@@ -578,15 +598,20 @@ def misprint_problems(recs, path, folder=HERE, papers=None):
         if not str(m.get("what", "")).strip():
             out.append(f"ERROR {name}:{n} say what is wrong in what")
         page = squash(paper["pages"][pg - 1])
-        if m.get("image_only"):
-            if len(page) >= 200:
-                out.append(f"ERROR {name}:{n} p.{pg} has text; quote it instead of image_only")
+        scan = scan_page(paper, pg)
+        # Readers of a scan reached for the rows' quote_unusable on a misprint too (O012, O099), so it stands for
+        # image_only; without either, a misprint on a scan could never pass.
+        flag = next((k for k in ("image_only", "quote_unusable") if m.get(k)), None)
+        if flag:
+            if not scan:
+                out.append(f"ERROR {name}:{n} p.{pg} has text; quote it instead of {flag}")
             continue
         q = squash(m.get("quote"))
+        hint = f'; p.{pg} has no text layer (a scan), so write "image_only": true instead of a quote' if scan else ""
         if not q:
-            out.append(f"ERROR {name}:{n} no quote")
+            out.append(f"ERROR {name}:{n} no quote{hint}")
         elif q not in page and not anchored(q, page):
-            out.append(f"ERROR {name}:{n} quote not found on p.{pg}; a misprint must be copied from the page")
+            out.append(f"ERROR {name}:{n} quote not found on p.{pg}; a misprint must be copied from the page{hint}")
     return out
 
 

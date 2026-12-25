@@ -22,23 +22,43 @@ FILLER = ("The enthalpies of formation of the rare earth orthophosphates were me
           "solution calorimetry in sodium molybdate at 975 K. ")
 
 
-@pytest.fixture(scope="module")
-def folder(tmp_path_factory):
-    d = tmp_path_factory.mktemp("reader")
+def reader_folder(d, texts):
+    """A plain extraction folder with the test paper, one page per text (an empty text is a page with no text layer)."""
     (d / "papers").mkdir()
     (d / "output").mkdir()
     doc = pymupdf.open()
-    page = doc.new_page()
-    text = (FILLER + "The trend is regular " + QUOTE + ". " + FILLER + "Table 2. " + CYCLE
-            + " Label dH(4) = dH_DS(CaCO3). " + FILLER)
-    page.insert_textbox(pymupdf.Rect(50, 50, 550, 800), text, fontsize=10)
+    for text in texts:
+        page = doc.new_page()
+        if text:
+            page.insert_textbox(pymupdf.Rect(50, 50, 550, 800), text, fontsize=10)
     doc.save(d / "papers" / f"{PAPER}.pdf")
     with (d / "paper_list.csv").open("w", encoding="utf-8-sig", newline="") as f:
         w = csv.writer(f)
         w.writerow(["order", "ledger_id", "set", "file", "doi", "pages", "title", "remark"])
-        w.writerow([1, "T001", "test", f"{PAPER}.pdf", "10.0000/test", 1, "planted", ""])
+        w.writerow([1, "T001", "test", f"{PAPER}.pdf", "10.0000/test", len(texts), "planted", ""])
     shutil.copy2(Path(parallax.rows.__file__), d / "check_rows.py")
     return d
+
+
+@pytest.fixture(scope="module")
+def folder(tmp_path_factory):
+    return reader_folder(tmp_path_factory.mktemp("reader"), [
+        FILLER + "The trend is regular " + QUOTE + ". " + FILLER + "Table 2. " + CYCLE + " Label dH(4) = dH_DS(CaCO3). "
+        + FILLER])
+
+
+# A publisher's line over every page of a scan, its only text (O099).
+BANNER = ("15512916, 1996, 7, Downloaded from https://example.org/doi/10.0000/test by A University Library on "
+          "[30/11/2026]. See the Terms and Conditions (https://example.org/terms) on the Online Library for rules "
+          "of use; OA articles are governed by the applicable Creative Commons License")
+
+
+@pytest.fixture(scope="module")
+def scan_folder(tmp_path_factory):
+    """p.1 an OCR text layer that prints 800 °C as 8OO0C (O098), p.2 no text layer (O012), p.3 to p.5 only a banner."""
+    p1 = (FILLER + "The trend is regular " + QUOTE + ". The mean specific heat is 0.0817 cal. per gm. between 0\" "
+          "and 8OO0C. ")
+    return reader_folder(tmp_path_factory.mktemp("scan"), [p1 + FILLER, "", BANNER, BANNER, BANNER])
 
 
 def row(n=1, **kw):
@@ -276,3 +296,58 @@ def test_phase_warnings():
     assert "'martensite' is printed nowhere" in w and "'gamma'" not in w and "'paramagnetic'" not in w
     scan = {"raw": "", "pages": ["", ""]}
     assert not any("printed nowhere" in x for x in phase_warnings(rows, scan, "x"))
+
+
+def misprint(location, **kw):
+    return {"ledger_id": "T001", "location": location, "what": "Table 2 and Table 3 print different values", **kw}
+
+
+@pytest.mark.parametrize("name,m,want", [
+    ("image_only on a page without text", misprint("p.2", image_only=True), None),
+    ("quote_unusable on a page without text", misprint("p.2", quote="", quote_unusable="scan, no text layer"), None),
+    ("image_only on a page with only a banner", misprint("p.3", image_only=True), None),
+    ("no quote on a scan names image_only", misprint("p.2", quote=""), 'no quote; p.2 has no text layer (a scan), so '
+                                                                       'write "image_only": true'),
+    ("quote typed from a banner page's image", misprint("p.3", quote="116.5 ± 8.9"),
+     'quote not found on p.3; a misprint must be copied from the page; p.3 has no text layer'),
+    ("image_only on a page with text", misprint("p.1", image_only=True),
+     "p.1 has text; quote it instead of image_only"),
+    ("quote_unusable on a page with text", misprint("p.1", quote="", quote_unusable="garbled"),
+     "p.1 has text; quote it instead of quote_unusable"),
+    ("a quote not on a page with text gets no scan hint", misprint("p.1", quote="nowhere in this paper at all"),
+     "quote not found on p.1; a misprint must be copied from the page"),
+])
+def test_a_misprint_on_a_scan(scan_folder, name, m, want):
+    got = [e for e in errors(run(scan_folder, misprint=m)) if "misprints.jsonl" in e]
+    if want is None:
+        assert got == [], name
+    else:
+        assert len(got) == 1 and want in got[0], (name, got)
+        if "p.1" in want:
+            assert "no text layer" not in got[0], (name, got)
+
+
+def test_a_zero_printed_as_the_letter_o():
+    from parallax.rows import ocr_zeros
+    assert ocr_zeros("between 0\" and 8OO0C.") == "between 0\" and 8000C."
+    assert ocr_zeros("Al2O3 and Fe2O3 at 1O00 K") == "Al2O3 and Fe2O3 at 1000 K"   # a formula keeps its O
+    assert ocr_zeros("CO2 and O2, 10 Oe") == "CO2 and O2, 10 Oe"
+    # The degree sign printed as o is not a zero: 25oC is 25 °C, never 250.
+    assert ocr_zeros("at 25oC, 300o and 1000oC; 10O kJ") == "at 25oC, 300o and 1000oC; 10O kJ"
+
+
+@pytest.mark.parametrize("printed,want", [
+    ("between 0° and 800°C.", None),
+    ("between 0° and 900°C.", "state.temperature_printed number 900 is neither in the quote nor printed on p.1"),
+])
+def test_a_state_number_the_text_layer_prints_with_letter_o(scan_folder, printed, want):
+    got = errors(run(scan_folder, rows=[row(state={"temperature_printed": printed, "unit_basis": "not stated"})]))
+    assert got == [] if want is None else any(want in e for e in got), got
+
+
+def test_a_degree_sign_printed_as_o_does_not_pass_a_tenfold_number(tmp_path):
+    d = reader_folder(tmp_path, [FILLER + "The trend is regular " + QUOTE + ". The sample was annealed at 25oC for a week. "
+                                 + FILLER])
+    assert not errors(run(d, rows=[row(state={"temperature_printed": "25", "unit_basis": "not stated"})]))
+    got = errors(run(d, rows=[row(state={"temperature_printed": "250", "unit_basis": "not stated"})]))
+    assert any("number 250 is neither in the quote nor printed on p.1" in e for e in got), got
