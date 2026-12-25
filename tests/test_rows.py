@@ -332,6 +332,8 @@ def test_a_zero_printed_as_the_letter_o():
     assert ocr_zeros("between 0\" and 8OO0C.") == "between 0\" and 8000C."
     assert ocr_zeros("Al2O3 and Fe2O3 at 1O00 K") == "Al2O3 and Fe2O3 at 1000 K"   # a formula keeps its O
     assert ocr_zeros("CO2 and O2, 10 Oe") == "CO2 and O2, 10 Oe"
+    # The degree sign printed as o is not a zero: 25oC is 25 °C, never 250.
+    assert ocr_zeros("at 25oC, 300o and 1000oC; 10O kJ") == "at 25oC, 300o and 1000oC; 10O kJ"
 
 
 @pytest.mark.parametrize("printed,want", [
@@ -341,3 +343,11 @@ def test_a_zero_printed_as_the_letter_o():
 def test_a_state_number_the_text_layer_prints_with_letter_o(scan_folder, printed, want):
     got = errors(run(scan_folder, rows=[row(state={"temperature_printed": printed, "unit_basis": "not stated"})]))
     assert got == [] if want is None else any(want in e for e in got), got
+
+
+def test_a_degree_sign_printed_as_o_does_not_pass_a_tenfold_number(tmp_path):
+    d = reader_folder(tmp_path, [FILLER + "The trend is regular " + QUOTE + ". The sample was annealed at 25oC for a week. "
+                                 + FILLER])
+    assert not errors(run(d, rows=[row(state={"temperature_printed": "25", "unit_basis": "not stated"})]))
+    got = errors(run(d, rows=[row(state={"temperature_printed": "250", "unit_basis": "not stated"})]))
+    assert any("number 250 is neither in the quote nor printed on p.1" in e for e in got), got

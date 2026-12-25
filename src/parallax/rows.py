@@ -77,13 +77,14 @@ DECIMAL_GAP = re.compile(r"(?<![\d.])(\d{1,3}\.) (?=\d)")
 squash = lambda s: re.sub(r"\s+", " ", DECIMAL_GAP.sub(r"\1", DIGIT_GAP.sub("", s or ""))).strip()
 numbers = lambda s: re.findall(r"\d+(?:[.,]\d+)?", str(s))
 DECIMAL_COLON = re.compile(r"(\d):(\d)")
-# An OCR text layer can give a zero as the letter O ("8OO0C" for 800 °C, O098). In a run that starts with a digit the O
-# is read back as 0 when a number is looked up; a run after a letter is a formula (Al2O3) and stays as it is.
-OCR_ZERO = re.compile(r"(?<![A-Za-z])\d[\dOo]*[Oo][\dOo]*")
+# An OCR text layer can give a zero as the letter O ("8OO0C" for 800 °C, O098). A capital O between digits is read back
+# as 0 when a number is looked up. A run after a letter is a formula (Al2O3) and stays as it is, and so does an O or o
+# after the last digit: old scans print the degree sign as o ("25oC" is 25 °C), and reading it as 0 would pass 250.
+OCR_ZERO = re.compile(r"(?<![A-Za-z])\d[\dO]*O[\dO]*\d")
 
 
 def ocr_zeros(s):
-    return OCR_ZERO.sub(lambda m: re.sub("[Oo]", "0", m.group(0)), s)
+    return OCR_ZERO.sub(lambda m: m.group(0).replace("O", "0"), s)
 
 
 # The label cell of a cycle-table line (rule 172), written after a semicolon in value, as in "...; dH(4) = dH_DS(AO)". The
