@@ -338,7 +338,7 @@ python -m parallax setup --name <name> --profile orchid_entries      or new_proj
 The readers then write only values with an ORCHID property code, and the calorimetric values ORCHID has no code for,
 with code `NONE`: solution and drop-solution enthalpies, reaction enthalpies and the lines of a thermochemical cycle,
 formation values from oxides or other compounds, combustion enthalpies, dissociation energies of gaseous molecules,
-reaction Gibbs energies and equilibrium constants, entropy increments and mean specific heats, and the surface
+reaction Gibbs energies, entropies and equilibrium constants, entropy increments and mean specific heats, and the surface
 energetics of fine-grained phases (surface
 and interface energies and enthalpies, excess enthalpies, surface free energies, entropies, stresses and tensions, water
 adsorption and immersion enthalpies, polymorph crossover sizes, and the areas, sizes, water contents and angles they are

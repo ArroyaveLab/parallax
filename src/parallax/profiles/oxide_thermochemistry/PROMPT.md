@@ -446,8 +446,9 @@ convert, average, round or summarize.
      entropy, equilibrium constant and temperature of a gas-phase exchange reaction** (Ce(g) + LaO(g) = La(g) + CeO(g))
      have topic `activity_or_vapor` and `value_type` calculated for a heat or entropy derived from the measured
      constants, `measured` for the constants and their temperatures; `phases` keeps the printed state labels ("Ce(g)").
-     Under the ORCHID-entries protocol, which keeps no NONE row with that topic, the heat of such a reaction has topic
-     `enthalpy_of_formation` and its equilibrium constant topic `gibbs_energy`. A dissociation energy D0 of a gaseous
+     Under the ORCHID-entries protocol, which keeps no NONE row with that topic, the heat and the entropy of such a
+     reaction have topic `enthalpy_of_formation` and its equilibrium constant topic `gibbs_energy`; the entropy is a
+     reaction entropy, not an entropy increment, so it takes no `entropy` topic. A dissociation energy D0 of a gaseous
      molecule or a difference of two D0 is the enthalpy of a dissociation reaction: topic `enthalpy_of_formation`,
      `property_code` NONE (ORCHID has no code for it), the molecule in `phases`. A heat of sublimation
      or formation that a footnote takes from another work has `value_type` cited and that work in `source`. Rule 141
