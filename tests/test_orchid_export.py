@@ -562,3 +562,12 @@ def test_uncoded_rows_are_listed_as_candidates_for_new_codes(tmp_path):
         (2, "dissociation energy D0 of YbO(g)", ["YbO(g)"])]
     assert json.loads((tmp_path / "t_report.json").read_text(encoding="utf-8"))["uncoded_by_topic"] == {
         "enthalpy_of_formation": 1}
+
+
+def test_an_uncoded_row_without_a_topic_does_not_stop_the_export(tmp_path):
+    # Rows that never went through the checker may lack a topic; the count must not fail on them.
+    rows = [row(row=1, property_code="NONE", topic=None),
+            row(row=2, property_code="NONE", topic="enthalpy_of_formation")]
+    rep = ox.export_rows(rows, WHO)
+    assert rep.summary()["uncoded_by_topic"] == {"(no topic)": 1, "enthalpy_of_formation": 1}
+    ox.write(rep, tmp_path, "t")

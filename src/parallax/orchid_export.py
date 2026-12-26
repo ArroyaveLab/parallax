@@ -124,7 +124,7 @@ class Report:
         return {"exported": len(self.records), "skipped": len(self.skipped), "skipped_by_reason": reasons,
                 "warnings": len(self.warnings), "rows_without_property_code": self.without_property_code,
                 "rows_not_a_state_value": self.not_a_state_value,
-                "uncoded_by_topic": dict(sorted(Counter(u["topic"] for u in self.uncoded).items())),
+                "uncoded_by_topic": dict(sorted(Counter(u["topic"] or "(no topic)" for u in self.uncoded).items())),
                 "figure_values_held": len(self.figure_values),
                 "phase_labels_mapped": f"{mapped} of {labels}",
                 "unmapped_phase_labels": {k: dict(sorted(v.items())) for k, v in sorted(self.unmapped.items())},
