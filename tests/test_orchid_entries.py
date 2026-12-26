@@ -129,3 +129,16 @@ def test_an_enthalpy_increment_from_0_k_is_kept_with_its_range():
     assert no_range and "temperature range" in no_range[0]
     short = (PROFILES / "orchid_entries" / "PROMPT.md").read_text(encoding="utf-8")
     assert "| `enthalpy_increment` |" in short and "`mole_percent`" in short
+
+
+def test_a_dissociation_energy_is_kept_as_a_reaction_enthalpy():
+    # O136 of the oxide campaign: rule 149 gave D0 the topic `other`, which this protocol refuses under NONE, so both
+    # readers of a paper holding only D0 values could write nothing.
+    d0 = {"property_code": "NONE", "topic": "enthalpy_of_formation", "value_type": "measured",
+          "quantity": "dissociation energy D0 of YbO(g)"}
+    assert checker.scope_problems(d0, "orchid_entries") == []
+    assert checker.scope_problems({**d0, "topic": "other"}, "orchid_entries")
+    short = (PROFILES / "orchid_entries" / "PROMPT.md").read_text(encoding="utf-8")
+    assert "dissociation energy D~0~ of a gaseous molecule" in short
+    full = (PROFILES / "oxide_thermochemistry" / "PROMPT.md").read_text(encoding="utf-8")
+    assert "two D0 has topic `other`" not in full and "dissociation reaction: topic `enthalpy_of_formation`" in full
