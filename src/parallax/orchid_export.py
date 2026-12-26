@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -94,6 +95,10 @@ PRESSURE_UNITS = {"pa": 1.0, "kpa": 1e3, "mpa": 1e6, "gpa": 1e9, "bar": 1e5, "at
                   "mmhg": 133.322368}
 
 
+UNCODED_KEYS = ("paper", "ledger_id", "row", "system", "topic", "quantity", "phases", "value", "unit", "value_type",
+                "source", "location")
+
+
 @dataclass
 class Report:
     records: list[dict] = field(default_factory=list)
@@ -105,6 +110,9 @@ class Report:
     no_registry: set[str] = field(default_factory=set)
     without_property_code: int = 0
     not_a_state_value: int = 0
+    # NONE rows: values an assessment needs that ORCHID has no code for. Listed so the kinds that recur can be proposed
+    # to ORCHID as new codes.
+    uncoded: list[dict] = field(default_factory=list)
 
     def summary(self) -> dict:
         reasons: dict[str, int] = {}
@@ -116,6 +124,7 @@ class Report:
         return {"exported": len(self.records), "skipped": len(self.skipped), "skipped_by_reason": reasons,
                 "warnings": len(self.warnings), "rows_without_property_code": self.without_property_code,
                 "rows_not_a_state_value": self.not_a_state_value,
+                "uncoded_by_topic": dict(sorted(Counter(u["topic"] or "(no topic)" for u in self.uncoded).items())),
                 "figure_values_held": len(self.figure_values),
                 "phase_labels_mapped": f"{mapped} of {labels}",
                 "unmapped_phase_labels": {k: dict(sorted(v.items())) for k, v in sorted(self.unmapped.items())},
@@ -589,6 +598,7 @@ def export_rows(rows: list[dict], contributor: dict, registry: PhaseRegistry | N
             continue
         if code == "NONE":
             rep.not_a_state_value += 1
+            rep.uncoded.append({k: row.get(k) for k in UNCODED_KEYS})
             continue
         where = {"paper": row.get("paper"), "ledger_id": row.get("ledger_id"), "row": row.get("row"),
                  "property_code": code}
@@ -672,7 +682,8 @@ def export_file(path: Path, contributor: dict, registry: PhaseRegistry | None = 
 
 def write(report: Report, out_dir: Path, stem: str) -> dict:
     """<stem>.json (the records, for orchid_contrib.py validate), <stem>_not_exported.jsonl, <stem>_figure_values.jsonl
-    (values read off figures, held until ORCHID takes them) and <stem>_report.json."""
+    (values read off figures, held until ORCHID takes them), <stem>_uncoded.jsonl (the NONE rows, candidates for new
+    codes) and <stem>_report.json."""
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / f"{stem}.json").write_text(json.dumps({"records": report.records}, indent=1, ensure_ascii=False),
@@ -681,6 +692,8 @@ def write(report: Report, out_dir: Path, stem: str) -> dict:
         "".join(json.dumps(s, ensure_ascii=False) + "\n" for s in report.skipped), encoding="utf-8", newline="\n")
     (out_dir / f"{stem}_figure_values.jsonl").write_text(
         "".join(json.dumps(s, ensure_ascii=False) + "\n" for s in report.figure_values), encoding="utf-8", newline="\n")
+    (out_dir / f"{stem}_uncoded.jsonl").write_text(
+        "".join(json.dumps(u, ensure_ascii=False) + "\n" for u in report.uncoded), encoding="utf-8", newline="\n")
     (out_dir / f"{stem}_report.json").write_text(json.dumps(
         {**report.summary(), "phases_not_observed": report.not_observed, "warning_list": report.warnings},
         indent=1, ensure_ascii=False), encoding="utf-8")

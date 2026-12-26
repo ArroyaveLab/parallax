@@ -236,7 +236,9 @@ composition, reference state and the evidence for it. Readers now write the same
   becomes 298.15 K, a formula label gives the composition, and the quote is clipped to 240 characters around the value.
   Whatever the paper does not give is listed with a code (`temperature_missing`, `reference_state_missing`,
   `unit_basis_unstated`, `composition_mass_percent` and others) in `<name>_not_exported.jsonl` and
-  `<name>_report.json`, so a missing state is a visible gap and not a default.
+  `<name>_report.json`, so a missing state is a visible gap and not a default. Rows with code `NONE`, the values an
+  assessment needs that ORCHID has no code for, are listed in `<name>_uncoded.jsonl` and counted by topic in the
+  report, so the kinds that recur can be proposed to ORCHID as new codes.
 - The records are checked by ORCHID's own validator in the tests when a checkout of orchid-data is given in the
   `ORCHID_DATA` environment variable.
 
@@ -335,8 +337,9 @@ python -m parallax setup --name <name> --profile orchid_entries      or new_proj
 
 The readers then write only values with an ORCHID property code, and the calorimetric values ORCHID has no code for,
 with code `NONE`: solution and drop-solution enthalpies, reaction enthalpies and the lines of a thermochemical cycle,
-formation values from oxides or other compounds, combustion enthalpies, reaction Gibbs energies and equilibrium
-constants, entropy increments and mean specific heats, and the surface energetics of fine-grained phases (surface
+formation values from oxides or other compounds, combustion enthalpies, dissociation energies of gaseous molecules,
+reaction Gibbs energies and equilibrium constants, entropy increments and mean specific heats, and the surface
+energetics of fine-grained phases (surface
 and interface energies and enthalpies, excess enthalpies, surface free energies, entropies, stresses and tensions, water
 adsorption and immersion enthalpies, polymorph crossover sizes, and the areas, sizes, water contents and angles they are
 derived from, topic `surface_energetics`). A value shown only in a figure is read off the figure; a

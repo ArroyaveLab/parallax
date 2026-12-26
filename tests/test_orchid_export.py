@@ -547,3 +547,27 @@ def test_mol_percent_with_the_balance_component_unprinted_is_a_gap():
     with pytest.raises(ox.Gap) as gap:
         ox.mole_fractions({"basis": "mole_percent", "values": {"SiO2": 75.2}}, "state.composition")
     assert gap.value.code == "composition_partial_components"
+
+
+def test_uncoded_rows_are_listed_as_candidates_for_new_codes(tmp_path):
+    d0 = row(row=2, property_code="NONE", quantity="dissociation energy D0 of YbO(g)", value="94.2",
+             phases=["YbO(g)"], system="O-Yb")
+    rep = ox.export_rows([row(), d0], WHO)
+    s = rep.summary()
+    assert s["exported"] == 1 and s["rows_not_a_state_value"] == 1
+    assert s["uncoded_by_topic"] == {"enthalpy_of_formation": 1}
+    ox.write(rep, tmp_path, "t")
+    listed = [json.loads(x) for x in (tmp_path / "t_uncoded.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert [(u["row"], u["quantity"], u["phases"]) for u in listed] == [
+        (2, "dissociation energy D0 of YbO(g)", ["YbO(g)"])]
+    assert json.loads((tmp_path / "t_report.json").read_text(encoding="utf-8"))["uncoded_by_topic"] == {
+        "enthalpy_of_formation": 1}
+
+
+def test_an_uncoded_row_without_a_topic_does_not_stop_the_export(tmp_path):
+    # Rows that never went through the checker may lack a topic; the count must not fail on them.
+    rows = [row(row=1, property_code="NONE", topic=None),
+            row(row=2, property_code="NONE", topic="enthalpy_of_formation")]
+    rep = ox.export_rows(rows, WHO)
+    assert rep.summary()["uncoded_by_topic"] == {"(no topic)": 1, "enthalpy_of_formation": 1}
+    ox.write(rep, tmp_path, "t")
