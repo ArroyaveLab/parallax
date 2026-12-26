@@ -1,6 +1,7 @@
 """The ORCHID-entries protocol: a project started from that profile takes coded printed values only, and a reader
 accounts for every page, table and figure it wrote nothing for."""
 import json
+from pathlib import Path
 
 import pytest
 from test_figure_finish import figure_pdf, view
@@ -142,3 +143,18 @@ def test_a_dissociation_energy_is_kept_as_a_reaction_enthalpy():
     assert "dissociation energy D~0~ of a gaseous molecule" in short
     full = (PROFILES / "oxide_thermochemistry" / "PROMPT.md").read_text(encoding="utf-8")
     assert "two D0 has topic `other`" not in full and "dissociation reaction: topic `enthalpy_of_formation`" in full
+
+
+def test_a_reaction_entropy_is_kept_with_the_reaction_enthalpies():
+    # Rule 149 named the heat and the equilibrium constant of a gas-phase exchange reaction under this protocol but not
+    # its entropy, and topic `entropy` is for increments with a range, so a paper printing one could stall like O136.
+    ds = {"property_code": "NONE", "topic": "enthalpy_of_formation", "value_type": "calculated",
+          "quantity": "entropy of the exchange reaction Ce(g) + LaO(g) = La(g) + CeO(g)"}
+    assert checker.scope_problems(ds, "orchid_entries") == []
+    short = (PROFILES / "orchid_entries" / "PROMPT.md").read_text(encoding="utf-8")
+    assert "the entropy of a reaction (an exchange" in short
+    assert "never the entropy of a reaction (that is `enthalpy_of_formation`)" in short
+    rules = Path(__file__).resolve().parents[1] / "local" / "rules" / "oxide_rules_verbatim.md"
+    for f in (PROFILES / "oxide_thermochemistry" / "PROMPT.md", rules):
+        assert "the heat and the entropy of such a\n     reaction have topic `enthalpy_of_formation`" in f.read_text(
+            encoding="utf-8").replace("\r\n", "\n")
