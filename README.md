@@ -356,11 +356,12 @@ protocol.
 
 ## Open models as readers (in testing)
 
-`parallax.local_reader` lets an open vision model (Gemma 4 31B, two readings made to differ) served by vLLM read a
-paper in place of a reader agent: the program keeps the pages, rows, checker and fixes, and the model reads one page image at a time.
-It reads with the short ORCHID-entries prompt (`--profile orchid_entries`: only values with an ORCHID property code,
-and the calorimetric values ORCHID has no code for). Setup on the Grace cluster, the first scores and the LoRA
-fine-tuning are in [local/README.md](local/README.md). No fine-tuned adapter is released yet. `parallax.prohibited` refuses models from
+`parallax.local_reader` lets an open vision model served by vLLM read a paper in place of a reader agent, two
+readings made to differ: the program keeps the pages, rows, checker and fixes, and the model reads one page image at
+a time. Inkling 2 Mini reads the text and tables and Muse Glimmer 1.5 30B the graphs; Gemma 4 31B was tested too. It
+reads with the short ORCHID-entries prompt (`--profile orchid_entries`: only values with an ORCHID property code,
+and the calorimetric values ORCHID has no code for). Setup on the Grace, Sol and VISION clusters, the scores on
+the surface energetics and oxide papers and the LoRA fine-tuning are in [local/README.md](local/README.md). No fine-tuned adapter is released yet. `parallax.prohibited` refuses models from
 developers on the Texas prohibited technologies list (Qwen, DeepSeek, GLM, Kimi and others) and models built on them.
 
 ## Contents

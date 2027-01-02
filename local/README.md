@@ -1,13 +1,17 @@
 # Open models as readers (in testing)
 
-`parallax.local_reader` lets an open vision model read a paper in place of a reader agent: Gemma 4 31B, served by
-vLLM. The model only reads one page image at a time and writes rows; the program does the rest (page order, row
-numbers, the checker, asking for fixes, tables column by column, the running text beside a table, figures). The aim
-is the ORCHID pass: two local readers in place of the two Sonnet readers, with a Claude reviewer settling their
+`parallax.local_reader` lets an open vision model served by vLLM read a paper in place of a reader agent. Three
+models have been tested: Gemma 4 31B, Inkling 2 Mini and Muse Glimmer 1.5 30B. The oxide run below uses Inkling for
+the text and tables and Muse for a second reading with graphs; Gemma is no longer used there, since Inkling found
+more of the key on the surface energetics test and Muse reads graphs better.
+
+The model only reads one page image at a time and writes rows; the program does the rest (page order, row numbers,
+the checker, asking for fixes, tables column by column, the running text beside a table, figures). The aim is the
+ORCHID pass: two local readers in place of the two Sonnet readers, with a Claude reviewer settling their
 disagreements as before.
 
-The two readers are two Gemma readings made to differ. Reader B sees the page at another zoom, reads the tables
-before the rest of the page, and samples with a fixed seed (`VARIANTS` in `local_reader.py`); a job made with
+The two readers are two readings of the same model made to differ. Reader B sees the page at another zoom, reads the
+tables before the rest of the page, and samples with a fixed seed (`VARIANTS` in `local_reader.py`); a job made with
 `--reader B` is read that way. Their fine-tuned adapters are trained on separate halves of the papers
 (`build_training.py --half A` and `--half B`), so they do not learn the same papers' mistakes. Values both readers
 write alike can still share an error the same weights make, so the reviewer's checks on the page stay as they are.
@@ -144,6 +148,41 @@ reasoning token IDs on its own; the readings were complete regardless.
 
 A copy or a zip can drop a job's empty `output/` folder, and the first Sol pilot lost all 30 readings that way. The
 reader now makes the folder when it is missing.
+
+## The oxide thermochemistry run on ASU Sol (2027-01-02)
+
+All 1,316 papers of the oxide thermochemistry list are being read on Sol by Inkling: reader A, reader B and the
+scout for each paper, 3,948 readings, one A100 each, with the settings of the surface energetics test above and
+graphs off. Each reading lists the graphs that hold data, and Muse reads all the papers a second time with graphs on;
+that run is queued and has no results yet.
+
+392 papers of the first 400 have been compared with the Sonnet pass of the same papers. The key is the ORCHID-coded
+printed values both Sonnet readers wrote alike, matched by page and number:
+
+| Papers | Compared | Key | Reader A | Reader B | Scout | A or B | Any of the three |
+|---|---|---|---|---|---|---|---|
+| 1 to 100 | 97 | 9,571 | 8,963 (93.6%) | 9,140 (95.5%) | 8,398 (87.7%) | 9,342 (97.6%) | 9,465 (98.9%) |
+| 101 to 200 | 97 | 5,972 | 5,732 (96.0%) | 5,757 (96.4%) | 5,114 (85.6%) | 5,809 (97.3%) | 5,847 (97.9%) |
+| 201 to 300 | 99 | 4,336 | 4,215 (97.2%) | 4,231 (97.6%) | 3,472 (80.1%) | 4,276 (98.6%) | 4,296 (99.1%) |
+| 301 to 400 | 99 | 3,868 | 3,795 (98.1%) | 3,798 (98.2%) | 3,424 (88.5%) | 3,813 (98.6%) | 3,818 (98.7%) |
+| All | 392 | 23,747 | 22,705 (95.6%) | 22,926 (96.5%) | 20,408 (85.9%) | 23,240 (97.9%) | 23,426 (98.6%) |
+
+- In the first 100 papers most misses were on dense pages a reader did not finish (404 of reader A's 608). From
+  paper 101 on, most misses are on pages the reader finished. Over papers 1 to 500, 232 page-readings were left
+  unfinished, 21 of them on one paper.
+- That paper is a scan saved at a page size whose page images are too large for the model, and all three of its
+  readings failed.
+- On one dense composition table reader A wrote nothing and reader B wrote one value over and over. Two readings
+  are not enough on such a table; it goes to the reviewer with the page image.
+- Papers with no ORCHID values (luminescence, Raman, NMR and gas spectroscopy) get no rows from readers A and B,
+  as they should. The scout still writes rows for them.
+- 13 to 18% of the rows of each 100 papers fail the format checker, and many rows are out of scope or repeated. This
+  costs checking time, not data.
+
+Time per page per reading on one A100, not counting model loading, is about 8 minutes for Inkling's readers and 6
+for its scout (papers 1 to 500, median reading about an hour), and about 17 minutes for Muse with graphs on (the
+10-paper test). The three Inkling readings of papers 1 to 500 took about 1,650 GPU-hours, so the whole list needs
+about 4,300, and two Muse readings about 6,800.
 
 ## On TAMUS VISION (untested)
 
